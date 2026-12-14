@@ -1,4 +1,4 @@
-"""Infrastructure response formats; no business results are synthesized."""
+"""Health and error responses."""
 
 from typing import Literal
 
@@ -9,7 +9,7 @@ class HealthResponse(BaseModel):
     status: Literal["ok"] = "ok"
     service: str
     version: str
-    implementation: Literal["skeleton"] = "skeleton"
+    implementation: Literal["agent"] = "agent"
 
 
 class ValidationIssue(BaseModel):

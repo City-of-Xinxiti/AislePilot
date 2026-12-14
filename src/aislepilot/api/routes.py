@@ -1,4 +1,4 @@
-"""Chat API entry point; no model calls or synthetic assistant replies."""
+"""Shopping chat API."""
 
 from typing import Annotated
 
@@ -17,6 +17,9 @@ def get_chat_service(request: Request) -> ChatService:
 @router.post("/chat", response_model=ChatResponse)
 async def chat(
     payload: ChatRequest,
+    request: Request,
     service: Annotated[ChatService, Depends(get_chat_service)],
 ) -> ChatResponse:
-    return await service.reply(payload)
+    response = await service.reply(payload)
+    response.trace_id = request.state.request_id
+    return response

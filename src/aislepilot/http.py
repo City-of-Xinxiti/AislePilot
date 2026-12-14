@@ -1,12 +1,14 @@
-"""Request tracing and error responses for the service shell."""
+"""Request tracing and error responses."""
 
 import logging
 import time
 from uuid import uuid4
 
+import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from starlette.exceptions import HTTPException
 
 from aislepilot.schemas.common import ErrorDetail, ErrorResponse, ValidationIssue
@@ -37,7 +39,6 @@ def install_http_handlers(app: FastAPI, logger: logging.Logger) -> None:
         try:
             response = await call_next(request)
         except Exception as exc:
-            # Do not expose exception messages, which may contain future provider credentials.
             logger.error(
                 "request_id=%s exception_type=%s", request.state.request_id, type(exc).__name__
             )
@@ -50,7 +51,6 @@ def install_http_handlers(app: FastAPI, logger: logging.Logger) -> None:
                 ),
             )
         response.headers["X-Request-ID"] = request.state.request_id
-        # Deliberately omit query strings, request bodies, settings, and credentials.
         logger.info(
             "request_id=%s method=%s path=%s status=%s duration_ms=%.2f",
             request.state.request_id,
@@ -61,9 +61,30 @@ def install_http_handlers(app: FastAPI, logger: logging.Logger) -> None:
         )
         return response
 
-    @app.exception_handler(NotImplementedError)
-    async def unfinished(request: Request, exc: NotImplementedError) -> JSONResponse:
-        return error_response(request, 501, ErrorDetail(code="not_implemented", message=str(exc)))
+    @app.exception_handler(TimeoutError)
+    @app.exception_handler(httpx.TimeoutException)
+    async def timeout(request: Request, exc: Exception) -> JSONResponse:
+        return error_response(
+            request, 504, ErrorDetail(code="chat_timeout", message="请求超时，请重试。")
+        )
+
+    @app.exception_handler(httpx.HTTPError)
+    @app.exception_handler(ValidationError)
+    async def upstream_error(request: Request, exc: Exception) -> JSONResponse:
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        logger.warning(
+            "request_id=%s upstream_error=%s status=%s",
+            request.state.request_id,
+            type(exc).__name__,
+            status,
+        )
+        if isinstance(exc, httpx.NetworkError) or status in (404, 429, 503):
+            return error_response(
+                request, 503, ErrorDetail(code="unavailable", message="暂时无法回复，请稍后重试。")
+            )
+        return error_response(
+            request, 502, ErrorDetail(code="upstream_error", message="获取回复失败，请重试。")
+        )
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:

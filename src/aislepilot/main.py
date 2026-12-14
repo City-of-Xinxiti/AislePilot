@@ -1,4 +1,4 @@
-"""Application shell; constructing it never loads data or calls external services."""
+"""Local shopping agent API."""
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,7 +16,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="AislePilot",
         version=__version__,
-        description="Service skeleton. Business endpoints return 501 until learning tasks are implemented.",
+        description="Shopping conversations with local Qwen and AisleRank.",
         docs_url="/docs" if settings.docs_enabled else None,
         redoc_url=None,
         openapi_url="/openapi.json" if settings.docs_enabled else None,
@@ -35,7 +35,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/healthz", response_model=HealthResponse, tags=["health"])
     def health() -> HealthResponse:
-        # Process liveness only; does not mean an index/model/business flow is ready.
         return HealthResponse(service="AislePilot", version=__version__)
 
     app.include_router(
@@ -43,7 +42,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         prefix="/v1",
         responses={
             422: {"model": ErrorResponse, "description": "Invalid API request"},
-            501: {"model": ErrorResponse, "description": "Learning implementation is pending"},
+            502: {"model": ErrorResponse, "description": "Invalid upstream response"},
+            503: {"model": ErrorResponse, "description": "Service unavailable"},
+            504: {"model": ErrorResponse, "description": "Chat timeout"},
         },
     )
     return app

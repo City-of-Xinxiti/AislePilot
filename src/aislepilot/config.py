@@ -1,8 +1,8 @@
-"""Environment configuration. Settings do not open files, networks, or model clients."""
+"""AislePilot environment configuration."""
 
 from typing import Literal
 
-from pydantic import AnyHttpUrl, Field, SecretStr
+from pydantic import AnyHttpUrl, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,8 +20,8 @@ class Settings(BaseSettings):
     docs_enabled: bool = True
 
     rank_base_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:8001")
-    model_provider: str | None = None
-    model_name: str | None = None
-    model_api_key: SecretStr | None = None
+    ollama_base_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:11434")
+    model_name: str = Field(default="qwen3:14b", min_length=1)
+    model_timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
     max_tool_calls: int = Field(default=5, ge=1, le=50)
     tool_timeout_seconds: float = Field(default=10, gt=0, allow_inf_nan=False)

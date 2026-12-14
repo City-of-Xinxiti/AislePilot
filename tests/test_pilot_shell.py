@@ -1,5 +1,6 @@
-"""Verify only the Pilot shell; no model, tool, memory, or Agent logic is tested here."""
+"""HTTP contract for the shopping agent."""
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -17,13 +18,17 @@ def test_health_does_not_require_a_model_or_rank(client):
     response = client.get("/healthz")
     assert response.status_code == 200
     assert response.json()["service"] == "AislePilot"
-    assert response.json()["implementation"] == "skeleton"
+    assert response.json()["implementation"] == "agent"
 
 
-def test_chat_is_explicitly_not_implemented(client):
+def test_chat_reports_model_unavailable(client, monkeypatch):
+    async def offline(messages, schema):
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(client.app.state.service.agent.model, "structured", offline)
     response = client.post("/v1/chat", json={"message": "Find headphones"})
-    assert response.status_code == 501
-    assert response.json()["error"]["code"] == "not_implemented"
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "unavailable"
     assert response.json()["request_id"] == response.headers["X-Request-ID"]
     assert "reply" not in response.json()
 
@@ -43,7 +48,7 @@ def test_validation_errors_do_not_echo_extra_fields_or_credentials(client):
 
 def test_openapi_exposes_the_chat_contract(client):
     endpoint = client.get("/openapi.json").json()["paths"]["/v1/chat"]["post"]
-    assert "501" in endpoint["responses"]
+    assert "503" in endpoint["responses"]
     assert endpoint["requestBody"]["content"]["application/json"]
 
 

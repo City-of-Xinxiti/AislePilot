@@ -1,4 +1,4 @@
-"""Conversation and tool shapes; this does not implement tool authorization or execution."""
+"""Conversation and tool contracts."""
 
 from typing import Any, Literal
 
@@ -9,7 +9,7 @@ from aislepilot.schemas.catalog import ContractModel, NonEmptyText, Product
 
 class ChatRequest(ContractModel):
     message: NonEmptyText = Field(max_length=20000)
-    session_id: NonEmptyText | None = None
+    session_id: NonEmptyText | None = Field(default=None, max_length=128)
 
 
 class ChatResponse(ContractModel):
@@ -44,6 +44,7 @@ class ConversationMessage(ContractModel):
     content: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_call_id: str | None = None
+    tool_name: str | None = None
 
 
 class ModelTurn(ContractModel):

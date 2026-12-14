@@ -1,17 +1,39 @@
-"""B-05: Rank HTTP adapter slot. No HTTP requests are sent by this skeleton."""
+"""AisleRank catalog client."""
+
+from urllib.parse import quote
+
+import httpx
 
 from aislepilot.schemas.catalog import ProductResponse, SearchRequest, SearchResponse
 
 
 class RankClient:
     def __init__(self, base_url: str, timeout_seconds: float = 10) -> None:
-        self.base_url = base_url
+        self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
 
-    async def search_products(self, request: SearchRequest) -> SearchResponse:
-        """TODO: call GET /v1/products/search, mapping query to q; handle errors/timeouts."""
-        raise NotImplementedError("B-05: implement the AisleRank search adapter")
+    async def _get(self, path: str, params: dict) -> bytes:
+        async with httpx.AsyncClient(timeout=self.timeout_seconds, trust_env=False) as client:
+            response = await client.get(f"{self.base_url}/v1/products/{path}", params=params)
+            response.raise_for_status()
+            return response.content
 
-    async def get_product(self, product_id: str) -> ProductResponse:
-        """TODO: call GET /v1/products/{product_id}; validate the returned contract."""
-        raise NotImplementedError("B-05: implement the AisleRank detail adapter")
+    async def search_products(self, request: SearchRequest) -> SearchResponse:
+        params = request.model_dump(exclude_none=True)
+        params["q"] = params.pop("query")
+        return SearchResponse.model_validate_json(await self._get("search", params))
+
+    async def get_product(
+        self, product_id: str, *, dataset: str, record_id: str
+    ) -> ProductResponse:
+        params = {"source_dataset": dataset, "source_record_id": record_id}
+        body = await self._get(quote(product_id, safe=""), params)
+        result = ProductResponse.model_validate_json(body)
+        item = result.item
+        if (item.product_id, item.source.dataset, item.source.record_id) != (
+            product_id,
+            dataset,
+            record_id,
+        ):
+            raise httpx.DecodingError("Product identity mismatch")
+        return result

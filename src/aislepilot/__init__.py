@@ -1,3 +1,3 @@
-"""AislePilot service skeleton."""
+"""AislePilot shopping agent."""
 
 __version__ = "0.1.0"
