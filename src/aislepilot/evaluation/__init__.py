@@ -1,1 +1,1 @@
-"""evaluation: interfaces and learning implementation slots."""
+"""Shopping task capture, replay, scoring and paired comparisons."""

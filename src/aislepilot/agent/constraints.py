@@ -1,0 +1,234 @@
+"""Ground condition changes in user quotes before constructing Rank queries."""
+
+import re
+
+from aislepilot.memory.store import Constraint
+
+ATTRS = {
+    "wireless": "无线",
+    "bluetooth": "蓝牙",
+    "portable": "便携",
+    "noise cancelling": "降噪",
+    "waterproof": "防水",
+    "black": "黑色",
+    "red": "红色",
+    "white": "白色",
+    "adjustable": "可调节",
+    "stainless steel": "不锈钢",
+    "fragrance free": "无香",
+    "alcohol free": "无酒精",
+    "usb": "USB",
+    "xlr": "卡农",
+}
+RANK = set(ATTRS) - {"fragrance free", "alcohol free", "usb", "xlr"}
+ATTR_KEYS = {cn.casefold(): key for key, cn in ATTRS.items()}
+CATEGORIES = {
+    "microphone stand": "麦克风支架",
+    "microphone accessory": "麦克风配件",
+    "guitar strings": "吉他弦",
+    "guitar stand": "吉他支架",
+    "guitar picks": "吉他拨片",
+    "guitar accessory": "吉他配件",
+    "coffee filter": "咖啡滤纸",
+    "coffee maker": "咖啡机",
+    "microphone": "麦克风|话筒",
+    "guitar": "吉他",
+    "headphones": "耳机|耳麦",
+    "ice maker": "制冰机",
+    "cleanser": "洗面奶|洁面",
+    "shampoo": "洗发水",
+    "conditioner": "护发素",
+    "perfume": "香水",
+    "makeup brush": "化妆刷",
+    "lipstick": "口红",
+    "drum": "架子鼓",
+}
+
+
+def category(text):
+    text = re.sub(r"\bmics?\b", "microphone", text.lower())
+    return next(
+        (en for en, cn in CATEGORIES.items() if re.search(cn + r"|\b" + en + r"s?\b", text)), ""
+    )
+
+
+_MONEY_CODE = r"(?:usd|eur|cny|gbp|jpy|hkd|rmb|dollars?|yuan|euros?|pounds?)"
+_AMOUNT = r"\d+(?:[,.]\d+)*"
+_PRICE_PHRASE = re.compile(
+    rf"(?:\b(?:under|below|less than|up to|at most|no more than|max(?:imum)?(?: price)?|budget(?: of)?)\s*|[<≤]=?\s*)"
+    rf"(?:{_MONEY_CODE}\s*|[$¥€£]\s*)?{_AMOUNT}(?:\s*{_MONEY_CODE})?\b"
+    rf"|(?:\b{_MONEY_CODE}\s*|[$¥€£]\s*){_AMOUNT}\b"
+    rf"|\b{_AMOUNT}\s*{_MONEY_CODE}\b",
+    re.I,
+)
+_RATING_PHRASE = re.compile(
+    rf"\b(?:rated\s+)?(?:(?:at least|above|over|minimum)\s+)?{_AMOUNT}\s*[-+]?\s*stars?"
+    r"(?:\s+(?:and up|or (?:above|higher|better)))?\b",
+    re.I,
+)
+
+
+def catalog_terms(query):
+    query = re.sub(r"(?:型号|\bmodel\b)\s*[:：#]?\s*(?=[A-Za-z0-9_-]*\d)", " ", query, flags=re.I)
+    query = _RATING_PHRASE.sub(" ", query)
+    query = _PRICE_PHRASE.sub(" ", query)
+    query = re.sub(
+        r"\b(?:(?:min[_ ]?)?rating|(?:max[_ ]?)?price|budget|sort|currency)\b\s*[:=<>]*\s*(?:\d+(?:\.\d+)?|asc|desc|USD|CNY)?",
+        "",
+        query,
+        flags=re.I,
+    )
+    query = re.sub(r"\bmic\b", "microphone", query, flags=re.I)
+    query = re.sub(r"\s+\b(?:with|for|and|priced)\s*$", "", query, flags=re.I)
+    return " ".join(query.strip(" ,;").split())
+
+
+def category_only(quote):
+    name = category(quote)
+    if not name:
+        return False
+    entity = rf"(?:{CATEGORIES[name]}|{name}s?)"
+    return bool(
+        re.fullmatch(
+            rf"(?:请|帮我|麻烦|可以|我想|想|给我|找|买|推荐|搜|看|几款|一个|一把|一款|个|一下|"
+            rf"show me |find |some |a |an |please )*{entity}(?: options| please|[。！!？，,. ]|吗)*",
+            quote.strip(),
+            re.I,
+        )
+    )
+
+
+def merge(goal, plan, text, turn):
+    conditions = {c.value.casefold(): c for c in goal.conditions}
+    had_conditions = bool(conditions)
+    for edit in plan.changes:
+        if edit.quote not in text or category_only(edit.quote):
+            continue
+        key = edit.value.casefold()
+        if key in ATTR_KEYS:
+            key = ATTR_KEYS[key]
+            edit = edit.model_copy(update={"value": key})
+        if (
+            re.search(
+                r"(?:rating|stars?|price|currency|budget|评分|预算|\d+分|美元|人民币)",
+                key + " " + edit.quote,
+                re.I,
+            )
+            and key not in ATTRS
+        ):
+            continue
+        if key in CATEGORIES or key == category(text):
+            continue
+        if edit.kind in ("require", "exclude"):
+            # A description of the room or device informs the comparison.
+            start = text.index(edit.quote)
+            context = re.split(r"[，,。！!?？]", text[:start])[-1] + edit.quote
+            explicit = re.search(
+                r"必须|一定要|只要|不能|不要|拒绝|排除|不接受|不带|不含|禁止|不想要|"
+                r"\b(?:must|require|need|exclude|without|avoid|no|only)\b",
+                context,
+                re.I,
+            )
+            if not explicit and (edit.kind == "exclude" or key not in ATTRS):
+                kind = (
+                    "environment"
+                    if re.search(
+                        r"响|吵|噪|环境|房间|空间|桌面|设备|电脑|手机|键盘|noisy|loud|room|desk|computer",
+                        edit.quote,
+                        re.I,
+                    )
+                    else "prefer"
+                )
+                edit = edit.model_copy(update={"kind": kind})
+        if edit.kind in ("require", "exclude", "remove") and key in ATTRS:
+            if not re.search(re.escape(key) + "|" + ATTRS[key], edit.quote, re.I):
+                continue
+        if edit.kind == "remove":
+            conditions.pop(key, None)
+        else:
+            conditions[key] = edit.model_copy(update={"turn": turn})
+    for key, cn in ATTRS.items():
+        for match in re.finditer(
+            r"(不要求|取消|不用考虑|不要|排除|必须|一定要|最好|优先|\bmust not|\bexclude|\bwithout|\bmust|\bprefer)"
+            r"\s*(?:支持|有|是|be |have |support )?(" + cn + r"|\b" + key + r"\b)",
+            text,
+            re.I,
+        ):
+            prefix = match[1].lower()
+            if prefix in ("不要求", "取消", "不用考虑"):
+                conditions.pop(key, None)
+                continue
+            kind = "require"
+            if prefix in ("不要", "排除", "must not", "exclude", "without"):
+                kind = "exclude"
+            elif prefix in ("最好", "优先", "prefer"):
+                kind = "prefer"
+            conditions[key] = Constraint(kind=kind, value=key, quote=match[0], turn=turn)
+    goal.conditions = list(conditions.values())
+    goal.intent = plan.action
+    goal.missing_information = plan.missing if plan.action == "clarify" else ""
+    detected = category(text)
+    goal.category = detected or goal.category or category(plan.query)
+    if detected and not re.search(r"[A-Za-z]+\d|\d+[A-Za-z]+", text):
+        extra = [
+            a
+            for a, cn in ATTRS.items()
+            if (cn in text or re.search(r"\b" + a + r"\b", text, re.I))
+            and a not in conditions
+            and a in plan.query.lower()
+            and "不要求" + cn not in text
+        ]
+        if not goal.query or re.fullmatch(
+            r"(?:帮我|我想|想|请)?(?:搜|找|买|看看|推荐)(?:一款|几款|个|一把)?(?:"
+            + CATEGORIES[detected]
+            + r")(?:[，, ]*(?:预算|评分|价格|按|最多|至少|不超过|\d).*)?",
+            text,
+        ):
+            goal.query = " ".join([detected, *extra])
+    goal.query = catalog_terms(goal.query)
+    for condition in goal.conditions:
+        if condition.kind == "use":
+            goal.query = re.sub(
+                r"\s+for\s+" + re.escape(condition.value) + r"\b.*$", "", goal.query, flags=re.I
+            )
+    for a in ATTRS:
+        if "不要求" + ATTRS[a] in text or "取消" + ATTRS[a] in text:
+            goal.query = re.sub(r"\b" + a + r"\b", "", goal.query, flags=re.I)
+        goal.query = re.sub(
+            r"\b(?:must(?: have| be)?|exclude|without) " + a + r"\b", "", goal.query, flags=re.I
+        )
+    goal.query = " ".join(goal.query.split()) or goal.category
+    if goal.category and not category(goal.query) and not re.search(r"[a-zA-Z]+\d", goal.query):
+        goal.query = goal.category + " " + goal.query
+    exact = re.search(r"(?:型号|model)\s*[:：]?\s*([a-zA-Z0-9_-]*\d[a-zA-Z0-9_-]+)", text, re.I)
+    if exact:
+        goal.conditions = [
+            c
+            for c in goal.conditions
+            if not re.match(r"^(?:型号|model\b)", c.quote, re.I)
+            and c.value.lower() != exact[1].lower()
+        ]
+        if not re.search(r"\b" + re.escape(exact[1]) + r"\b", goal.query, re.I):
+            goal.query = f"{goal.category or goal.query} {exact[1]}".strip()
+        goal.conditions.append(
+            Constraint(kind="require", quote=exact[0], value=exact[1], turn=turn)
+        )
+    if goal.conditions:
+        goal.brief = "，".join(
+            dict.fromkeys(c.quote for c in sorted(goal.conditions, key=lambda c: c.priority))
+        )
+    elif had_conditions:
+        goal.brief = goal.category or goal.query
+    elif detected:
+        goal.brief = text[:500]
+
+
+def query_for(goal, query=None):
+    base = catalog_terms(query or goal.query) or goal.category or goal.query
+    for c in goal.conditions:
+        attr = c.value.lower()
+        if c.kind not in ("require", "exclude") or attr not in RANK:
+            continue
+        base = re.sub(r"\b" + attr + r"\b", "", base, flags=re.I)
+        base += (" must " if c.kind == "require" else " exclude ") + attr
+    return " ".join(base.split())

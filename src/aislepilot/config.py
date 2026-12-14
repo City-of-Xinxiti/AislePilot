@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["http://127.0.0.1:5173", "http://localhost:5173"]
     docs_enabled: bool = True
 
+    native_recovery: bool = False
+    database_path: str | None = "data/processed/pilot.sqlite3"
     rank_base_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:8001")
     ollama_base_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:11434")
     model_name: str = Field(default="qwen3:14b", min_length=1)

@@ -5,14 +5,19 @@ from typing import Literal
 
 from pydantic import Field
 
-from aislepilot.memory.store import SessionState, ShoppingGoal
+from aislepilot.agent.constraints import category, merge
+from aislepilot.memory.store import Constraint, SessionState, ShoppingGoal
 from aislepilot.schemas.catalog import ContractModel, Currency, Price
 
 
 class Decision(ContractModel):
-    action: Literal["clarify", "search_products", "get_product", "advise", "browse_by_use"]
+    action: Literal[
+        "clarify", "search_products", "get_product", "advise", "browse_by_use", "recommendations"
+    ]
     brief: str = Field(description="当前目标，保留使用场景、设备、必须项、排除项和偏好优先级")
     query: str = Field(description="英文商品名和关键属性，延续原品类时可留空", max_length=256)
+    changes: list[Constraint] = Field(default_factory=list, max_length=12)
+    missing: str = ""
     new_topic: bool = False
     max_price: Price | None = None
     currency: Currency | None = None
@@ -33,33 +38,108 @@ MONEY = re.compile(
 )
 
 
+def ground_numbers(plan: Decision, text: str) -> None:
+    """Keep edits tied to the current turn, with separate rating and price spans."""
+    number = r"\d+(?:\.\d+)?"
+    text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
+    rating = re.compile(
+        rf"(?:评分|星级|rating)\s*(?:至少|不低于|改成|为|at least|>=)?\s*({number})"
+        rf"|({number})\s*(?:分(?!钟)|星|stars?\b)",
+        re.I,
+    )
+    values = [float(m[1] or m[2]) for m in rating.finditer(text)]
+    if values and 1 <= values[-1] <= 5 and not plan.clear_rating:
+        plan.min_rating = values[-1]
+    elif plan.min_rating is not None and not re.search(r"评分|星|rating|分", text, re.I):
+        plan.min_rating = None
+    remaining = rating.sub("", text)
+    if (
+        plan.max_price is not None
+        and plan.max_price
+        not in [
+            float(v) for v in re.findall(rf"(?<![a-zA-Z0-9.]){number}(?![\da-zA-Z.])", remaining)
+        ]
+        and not re.search(r"[一二三四五六七八九十百千万两]+(?:元|美元|块|以内|左右)", remaining)
+    ):
+        plan.max_price = None
+
+
 def update_goal(state: SessionState, plan: Decision, text: str) -> ShoppingGoal:
+    ground_numbers(plan, text)
+    state.turn += 1
     old = state.goal
+    detected = category(text)
+    if (
+        old.category
+        and detected
+        and detected != old.category
+        and re.search(r"换个话题|改买|换成|换个品类|instead", text, re.I)
+    ):
+        plan.new_topic = True
+    if old.category and detected == old.category:
+        plan.new_topic = False
+    if (
+        not detected
+        and old.query
+        and (
+            plan.action in ("get_product", "browse_by_use")
+            or re.match(r"^(?:预算|评分|美元|人民币|不要求|不要|改成|取消|第[一二三123])", text)
+        )
+    ):
+        plan.new_topic = False
     if plan.new_topic and plan.action != "browse_by_use":
         old = ShoppingGoal()
         state.products.clear()
         state.messages.clear()
-    goal = old.model_copy()
-    goal.brief = plan.brief.strip() or old.brief
+    goal = old.model_copy(deep=True)
+    goal.brief = old.brief or text[:500]
     goal.query = plan.query.strip() or old.query
-    if plan.clear_rating:
+    if old.query and (
+        re.fullmatch(r"(?:美元|人民币|欧元|日元|USD|CNY|EUR|JPY)[。！! ]*", text.strip(), re.I)
+        or re.match(r"^(?:把)?(?:预算|评分|改成|取消预算|取消评分)", text.strip())
+    ):
+        goal.query = old.query
+    if plan.clear_rating and re.search(
+        r"不|取消|清除|放宽|撤销|去掉|remove|clear|any|no ", text, re.I
+    ):
         goal.min_rating = None
     elif plan.min_rating is not None:
         goal.min_rating = plan.min_rating
     if plan.sort:
         goal.sort = plan.sort
     accepting_offer = (
-        plan.action == "browse_by_use"
-        and old.budget_mode == "offer"
+        old.budget_mode == "offer"
+        and (
+            plan.action == "browse_by_use"
+            or re.fullmatch(
+                r"(?:可以|好啊?|行|先按用途看(?:看)?|同意|yes|ok|sure)[。！! ]*", text.strip(), re.I
+            )
+        )
+        and (plan.max_price is None or plan.max_price == old.max_price)
+        and not MONEY.search(text)
+        and re.search(
+            r"可以|行|好|同意|按用途|看看|先看|试试|愿意|接受|\b(?:yes|ok|sure)\b", text, re.I
+        )
         and not re.search(
-            r"不想|不要|不用|算了|不行|不可以|不接受|^不[，。！ ]?|\bno\b", text.strip(), re.I
+            r"不想|不要|不用|算了|拒绝|不同意|不愿意|不按|别|不看|不行|不可以|不接受|^不[，。！ ]?|\bno\b",
+            text.strip(),
+            re.I,
         )
     )
     if accepting_offer:
+        plan.action = "browse_by_use"
         goal.budget_mode = "by_use"
         goal.query = old.query
         goal.brief = old.brief
-    elif plan.clear_budget and plan.action != "browse_by_use":
+    elif (
+        plan.clear_budget
+        and plan.action != "browse_by_use"
+        and re.search(
+            r"取消|不设|不限|不限制|不考虑|忽略|去掉|撤销|清除|remove|clear|no budget|any price",
+            text,
+            re.I,
+        )
+    ):
         goal.max_price = goal.currency = None
         if goal.sort == "price_asc":
             goal.sort = "relevance"
@@ -74,8 +154,13 @@ def update_goal(state: SessionState, plan: Decision, text: str) -> ShoppingGoal:
             goal.currency = plan.currency
     if (goal.max_price, goal.currency) != (old.max_price, old.currency):
         goal.budget_mode = "strict"
-    if plan.action == "advise" and old.budget_mode == "offer":
+    if (
+        old.budget_mode == "offer"
+        and not accepting_offer
+        and (plan.action in ("advise", "browse_by_use") or re.search("不|拒绝", text))
+    ):
         goal.budget_mode = "strict"
+    merge(goal, plan, text, state.turn)
     state.goal = goal
     return goal
 
@@ -93,7 +178,7 @@ brief 写成完整的小结，包含买给谁、用途、优先级、明确的�
 单独的数字、设备名、是或否通常是在回答上一个问题。理解它指向什么，别再问已经回答的事。
 
 clarify：刚表达购买意向，还有一个答案会明显改变选择时，选此动作。
-例如刚说想买麦克风打游戏兼录歌，设备未知时先澄清连接设备。
+设备会影响接口选择时优先确认设备。
 如果已追问过，用户给了信息且品类明确，就开始找商品。预算可选，只有金额缺少币种才问币种。
 search_products：明确要看商品、给出具体条件、要求换一批或回答了关键问题，就搜索。
 query 使用精简英文品类和关键特征，区分商品和配件，保留型号。用途留在 brief。
@@ -101,9 +186,15 @@ query 使用精简英文品类和关键特征，区分商品和配件，保留�
 预算和评分只用独立字段。只填用户新给的数字，其余为 null。美元 USD，人民币 CNY。
 未给预算和币种时两项都留空。金额缺少币种时仍保存金额。回答上轮问题时 new_topic 为 false。
 get_product：追问或比较已展示的商品，用 indices 给出从 1 开始的原列表序号。比较全部可传空列表。
+recommendations：仅在没有明确品类且用户明确要求个性化推荐时使用。
 advise：一般选购知识、打招呼或用户拒绝继续搜索，直接回应。具体商品和在售情况要先查商品。
 预算模式 offer 时，只有用户明确同意先按用途看才用 browse_by_use。此时保留预算，clear_budget 为 false。
-用户明确取消预算才设置 clear_budget。取消评分同理。"""
+用户明确取消预算才设置 clear_budget。取消评分同理。
+评分、预算、排序、品类名只填专用字段。changes 只记录本轮明说的变化，quote 必须逐字摘录用户原文，value 用简短英文。
+use 表示用途，environment 表示设备和环境，prefer 表示偏好，require 表示必须，exclude 表示禁止，remove 表示撤销。
+使用环境、周围噪声和已经拥有的设备写入 environment，作为比较重点。只有用户明确排除的商品特征才写入 exclude。
+priority 1 为主要用途，2 为次要用途。没有新信息时 changes 为空。missing 只填一个影响决策的缺失信息。
+查询词只包含商品名、型号和用户明确提出的属性。保留型号。禁止从举例推断用户需求。"""
 
 GUIDE = """你在帮朋友挑商品。像用户一样说话，不用标题、列表或客套开场。
 先基于他最常做的事给一个具体方向。用一句话解释这个选择能解决什么实际麻烦，讲清因果。
@@ -112,5 +203,6 @@ GUIDE = """你在帮朋友挑商品。像用户一样说话，不用标题、列
 例如：用户说想买耳机，通勤为主偶尔跑步。
 可以说“我会先看戴得稳的入耳式，走动时不用总扶着，通勤也能隔掉一部分噪声。你平时更多坐地铁还是骑车？”
 涉及兼容性时，设备未知就问“你打算接在哪台设备上用？”别提前假设是电脑或承诺驱动兼容。
-要说清设计和使用方式如何影响结果。比如出声的位置和距离会影响收音，连接设备决定接口。
+要说清设计和使用方式如何影响结果。接口、驱动和配件要等设备确定后再判断。
+例如单人语音和录歌可以先看能靠近嘴边摆放的心形指向麦克风，靠近说话能提高人声相对背景声的比例，正面对人时背面拾音较弱。避免泛泛地要求降噪。
 直接给出两三句自然的回复，省略‘音质好、体验好、建议综合考虑’等空话。"""

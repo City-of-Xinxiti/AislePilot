@@ -35,3 +35,26 @@ class Tool[Args: ContractModel]:
         return ToolResult(
             name=call.name, call_id=call.call_id, content=content, is_error="error" in content
         )
+
+
+class ToolRegistry:
+    """Allow only registered actions with validated arguments."""
+
+    def __init__(self, *tools: Tool):
+        self.tools = {tool.spec.name: tool for tool in tools}
+        if len(self.tools) != len(tools):
+            raise ValueError("Duplicate tool name")
+
+    @property
+    def specs(self):
+        return [tool.spec for tool in self.tools.values()]
+
+    async def execute(self, call: ToolCall) -> ToolResult:
+        if call.name not in self.tools:
+            return ToolResult(
+                name=call.name,
+                call_id=call.call_id,
+                content={"error": "Unknown tool"},
+                is_error=True,
+            )
+        return await self.tools[call.name].execute(call)

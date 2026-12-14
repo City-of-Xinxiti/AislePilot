@@ -1,24 +1,28 @@
 """Catalog retrieval, budget diagnosis and product evidence."""
 
 import asyncio
-from typing import Literal
 
 import httpx
 
+from aislepilot.agent.constraints import query_for
 from aislepilot.config import Settings
 from aislepilot.integrations.rank import RankClient
 from aislepilot.memory.store import SessionState, ShoppingGoal
+from aislepilot.retrieval import retrieve
+from aislepilot.reviews import aggregate
 from aislepilot.schemas.catalog import Product, SearchRequest, SearchResponse
+from aislepilot.verification import violations
 
 
-def evidence(item: Product, index: int, *, detail: bool = False) -> dict:
+def evidence(item: Product, index: int, *, detail: bool = False, query: str = "") -> dict:
     fields = item.model_dump(include={"average_rating", "rating_number"})
     if item.price is not None and item.currency:
         fields.update(price=item.price, currency=item.currency)
     fields.update(index=index, title=item.title[:200])
-    facts = dict.fromkeys([*item.features, *item.description])
     limit = 260 if detail else 150
-    fields["features"] = [text[:limit] for text in list(facts)[:5]]
+    fields["features"] = [{"field": s.field, "text": s.text[:limit]} for s in retrieve(item, query)]
+    if detail and (opinions := aggregate(item.product_id)):
+        fields["review_opinions"] = opinions
     return fields
 
 
@@ -42,7 +46,7 @@ def matches(item: Product, search: SearchRequest, goal: ShoppingGoal) -> bool:
 
 def search_request(goal: ShoppingGoal, *, by_use: bool = False) -> SearchRequest:
     return SearchRequest(
-        query=goal.query,
+        query=query_for(goal),
         max_price=None if by_use else goal.max_price,
         currency=None if by_use else goal.currency,
         min_rating=goal.min_rating,
@@ -55,12 +59,25 @@ def search_request(goal: ShoppingGoal, *, by_use: bool = False) -> SearchRequest
 class CatalogTools:
     def __init__(self, rank: RankClient, state: SessionState, settings: Settings) -> None:
         self.rank = rank
+        self.native_recovery = settings.native_recovery
         self.state = state
         self.remaining = settings.max_tool_calls
         self.timeout = settings.tool_timeout_seconds
         self.calls: list[str] = []
         self.suggestions: list[str] = []
-        self.status: Literal["found", "empty", "currency_missing", "unavailable"] = "empty"
+        self.status = "empty"
+        self.seen = set()
+        self.observations = []
+        self.rejected = []
+        self.catalog = None
+        self.has_more = False
+        self.page_strategy = None
+
+    def observe(self, response):
+        if self.catalog and response.catalog_id != self.catalog:
+            raise httpx.DecodingError("Catalog changed during turn")
+        self.catalog = response.catalog_id
+        return response
 
     def _start(self, name: str) -> None:
         if self.remaining <= 0:
@@ -69,36 +86,76 @@ class CatalogTools:
         self.calls.append(name)
 
     async def _search(self, request: SearchRequest) -> SearchResponse:
+        signature = request.model_dump_json()
+        if signature in self.seen:
+            raise httpx.DecodingError("Repeated search")
+        self.seen.add(signature)
         self._start("search_products")
         async with asyncio.timeout(self.timeout):
-            return await self.rank.search_products(request)
+            return self.observe(await self.rank.search_products(request))
 
-    async def search_products(self, *, different_products: bool = False) -> list[Product]:
+    async def search_products(
+        self, *, different_products: bool = False, query: str | None = None, page: int = 1
+    ) -> list[Product]:
         goal = self.state.goal
         by_use = goal.budget_mode == "by_use"
         request = search_request(goal, by_use=by_use)
+        request = SearchRequest.model_validate(
+            {
+                **request.model_dump(),
+                "query": query_for(goal, query),
+                "page": page,
+                "page_strategy": self.page_strategy if page > 1 else None,
+            }
+        )
+        self.has_more = False
+        self.suggestions = []
+        self.rejected = []
+        self.status = "empty"
+        if request.model_dump_json() in self.seen:
+            self.status = "repeated"
+            return []
         try:
             response = await self._search(request)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 422:
+                self.status = "invalid"
                 return []
             raise
         self.suggestions = response.suggestions[:3]
+        self.has_more = response.has_more
+        self.page_strategy = response.page_strategy
         products = []
         seen = {p.product_id for p in self.state.products} if different_products else set()
         for item in response.items:
             if item.product_id in seen or not matches(item, request, goal):
                 continue
             seen.add(item.product_id)
+            if violations(item, goal):
+                self.rejected.append(item)
+                continue
             products.append(item)
         if products:
+            self.observations.extend(products)
             self.status = "found"
             return products
 
+        if self.rejected:
+            self.status = "evidence"
+            return []
         # A second lookup diagnoses missing currency. Its records stay out of the shortlist.
         if request.currency and self.remaining:
-            sample = await self._search(search_request(goal, by_use=True))
-            if any(p.price is not None and p.currency is None for p in sample.items):
+            probe = search_request(goal, by_use=True).model_copy(update={"query": request.query})
+            if probe.model_dump_json() in self.seen:
+                return []
+            sample = await self._search(probe)
+            if any(
+                p.price is not None
+                and p.currency is None
+                and matches(p, probe, goal)
+                and not violations(p, goal)
+                for p in sample.items
+            ):
                 self.status = "currency_missing"
                 goal.budget_mode = "offer"
         return []
@@ -107,30 +164,46 @@ class CatalogTools:
         products = self.state.products
         result = {}
         goal = self.state.goal
-        for index in dict.fromkeys(indices):
-            if not self.remaining:
-                break
-            if index < 1 or index > len(products):
-                continue
-            self._start("get_product")
+
+        async def load(index):
             product = products[index - 1]
             try:
                 async with asyncio.timeout(self.timeout):
-                    response = await self.rank.get_product(
-                        product.product_id,
-                        dataset=product.source.dataset,
-                        record_id=product.source.record_id,
+                    response = self.observe(
+                        await self.rank.get_product(
+                            product.product_id,
+                            dataset=product.source.dataset,
+                            record_id=product.source.record_id,
+                        )
                     )
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code == 404:
-                    continue
+                    return None
                 raise
             item = response.item
-            if goal.query and not matches(
-                item, search_request(goal, by_use=goal.budget_mode == "by_use"), goal
+            if violations(item, goal) or (
+                goal.query
+                and not matches(
+                    item, search_request(goal, by_use=goal.budget_mode == "by_use"), goal
+                )
             ):
-                continue
-            result[index] = item
-            products[index - 1] = item
+                return None
+            return item
+
+        selected = [i for i in dict.fromkeys(indices) if 1 <= i <= len(products)][: self.remaining]
+        for _ in selected:
+            self._start("get_product")
+        jobs = [asyncio.create_task(load(i)) for i in selected]
+        try:
+            loaded = await asyncio.gather(*jobs)
+        finally:
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
+        for index, item in zip(selected, loaded, strict=True):
+            if item:
+                result[index] = item
+                products[index - 1] = item
+                self.observations.append(item)
         self.status = "found" if result else "unavailable"
         return result

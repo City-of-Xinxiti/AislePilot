@@ -8,6 +8,7 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from aislepilot.config import Settings
+from aislepilot.events import emit
 from aislepilot.schemas.chat import ConversationMessage, ModelTurn, ToolCall, ToolSpec
 
 
@@ -40,6 +41,48 @@ class OllamaModelClient:
     ) -> ModelTurn:
         return await self._chat(messages, {"tools": [self._tool_payload(t) for t in tools]})
 
+    async def stream_answer(self, messages):
+        payload = {
+            "model": self.model_name,
+            "stream": True,
+            "think": False,
+            "options": {"temperature": 0.1, "num_ctx": 8192, "num_predict": 768},
+            "messages": [self._message_payload(m) for m in messages],
+        }
+        pieces = []
+        async with httpx.AsyncClient(timeout=self.timeout_seconds, trust_env=False) as client:
+            async with client.stream("POST", f"{self.base_url}/api/chat", json=payload) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                        text = data["message"]["content"]
+                        if not isinstance(text, str):
+                            raise ValueError
+                    except (KeyError, TypeError, ValueError) as exc:
+                        raise httpx.DecodingError("Invalid stream event") from exc
+                    if text:
+                        for mark in ("？", "?"):
+                            if mark in text:
+                                text = text.split(mark, 1)[0] + mark
+                        text = text.replace("*", "")
+                        pieces.append(text)
+                        emit("delta", text=text)
+                    if data.get("done"):
+                        if data.get("done_reason") == "length":
+                            break
+                        emit(
+                            "usage",
+                            prompt=data.get("prompt_eval_count"),
+                            completion=data.get("eval_count"),
+                        )
+                        return "".join(pieces)
+                    if text.endswith(("?", "？")):
+                        return "".join(pieces)
+        raise httpx.DecodingError("Incomplete stream")
+
     async def _chat(self, messages: Sequence[ConversationMessage], options: dict) -> ModelTurn:
         payload = {
             "model": self.model_name,
@@ -56,6 +99,7 @@ class OllamaModelClient:
         try:
             data = response.json()
             message = data["message"]
+            emit("usage", prompt=data.get("prompt_eval_count"), completion=data.get("eval_count"))
             calls = [
                 ToolCall(
                     call_id=call.get("id") or str(uuid4()),

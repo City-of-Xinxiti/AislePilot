@@ -4,7 +4,12 @@ from urllib.parse import quote
 
 import httpx
 
-from aislepilot.schemas.catalog import ProductResponse, SearchRequest, SearchResponse
+from aislepilot.schemas.catalog import (
+    ProductResponse,
+    RecommendationResponse,
+    SearchRequest,
+    SearchResponse,
+)
 
 
 class RankClient:
@@ -17,6 +22,14 @@ class RankClient:
             response = await client.get(f"{self.base_url}/v1/products/{path}", params=params)
             response.raise_for_status()
             return response.content
+
+    async def recommendations(self, user_id: str) -> RecommendationResponse:
+        async with httpx.AsyncClient(timeout=self.timeout_seconds, trust_env=False) as client:
+            response = await client.get(
+                self.base_url + "/v1/recommendations", params={"user_id": user_id, "top_k": 8}
+            )
+            response.raise_for_status()
+            return RecommendationResponse.model_validate_json(response.content)
 
     async def search_products(self, request: SearchRequest) -> SearchResponse:
         params = request.model_dump(exclude_none=True)
