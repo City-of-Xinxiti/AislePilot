@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import Field
 
 from aislepilot.agent.constraints import category, merge
+from aislepilot.agent.headphones import headband_change
 from aislepilot.memory.store import Constraint, SessionState, ShoppingGoal
 from aislepilot.schemas.catalog import ContractModel, Currency, Price
 
@@ -22,6 +23,7 @@ class Decision(ContractModel):
         default_factory=list, max_length=3, description="待确认的推断，仅用于提问"
     )
     new_topic: bool = False
+    min_price: Price | None = None
     max_price: Price | None = None
     currency: Currency | None = None
     min_rating: float | None = Field(default=None, ge=1, le=5)
@@ -65,6 +67,11 @@ def ground_numbers(plan: Decision, text: str) -> None:
     number = r"\d+(?:\.\d+)?"
     text = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", text)
     text = re.sub(
+        r"(\d+(?:\.\d+)?)\s*([千万])(?=美元|日元|欧元|港元|元|块|美金|人民币|以内|左右|$)",
+        lambda m: format(float(m[1]) * (10000 if m[2] == "万" else 1000), ".12g"),
+        text,
+    )
+    text = re.sub(
         r"[零〇一二三四五六七八九十百千万两]+(?=美元|元|块|美金|欧元|人民币|以内|左右)",
         lambda m: str(chinese_amount(m[0])),
         text,
@@ -80,15 +87,27 @@ def ground_numbers(plan: Decision, text: str) -> None:
     elif plan.min_rating is not None and not re.search(r"评分|星|rating|分", text, re.I):
         plan.min_rating = None
     remaining = rating.sub("", text)
+    span = re.search(
+        rf"(?<![\d.])({number})\s*(?:元|美元|欧元|块)?\s*(?:到|至|[-~～])\s*({number})\s*(?=日元|美元|欧元|人民币|元|块|美金|港元|USD|CNY|EUR)",
+        remaining,
+        re.I,
+    )
+    plan.min_price = None
+    if span and float(span[1]) <= float(span[2]):
+        plan.min_price, plan.max_price = float(span[1]), float(span[2])
     explicit = list(
         re.finditer(
             rf"(?:预算(?:是|最多|改成|改为|调到)?|最多花|价格(?:不超过|上限|控制在))\s*({number})(?![\d.])",
             remaining,
         )
     )
-    if len(explicit) == 1 and not re.search(
-        r"取消|撤销|不看|(?:到|至|[-~])\s*\d+(?:元|块|美元)?\s*(?:到|至)|[-~至]\s*\d|\d\s*到\s*\d",
-        remaining,
+    if (
+        not span
+        and len(explicit) == 1
+        and not re.search(
+            r"取消|撤销|不看|(?:到|至|[-~])\s*\d+(?:元|块|美元)?\s*(?:到|至)|[-~至]\s*\d|\d\s*到\s*\d",
+            remaining,
+        )
     ):
         plan.max_price = float(explicit[0][1])
     currency = {
@@ -115,6 +134,9 @@ def ground_numbers(plan: Decision, text: str) -> None:
         remaining,
         flags=re.I,
     )
+    code = re.search(r"\d\s*(USD|EUR|CNY|RMB|GBP|HKD|JPY)\b", text, re.I)
+    if code:
+        plan.currency = "CNY" if code[1].upper() == "RMB" else code[1].upper()
     if plan.max_price is not None and plan.max_price not in [
         float(v) for v in re.findall(rf"(?<![a-zA-Z0-9.]){number}(?![\da-zA-Z.])", remaining)
     ]:
@@ -133,6 +155,8 @@ def update_goal(state: SessionState, plan: Decision, text: str) -> ShoppingGoal:
         and re.search(r"换个话题|改买|换成|换个品类|instead", text, re.I)
     ):
         plan.new_topic = True
+    if old.category == "headphones" and not detected and headband_change(text):
+        plan.new_topic = False
     if old.category and detected == old.category:
         plan.new_topic = False
     if (
@@ -144,8 +168,17 @@ def update_goal(state: SessionState, plan: Decision, text: str) -> ShoppingGoal:
         )
     ):
         plan.new_topic = False
+    if (
+        detected
+        and old.category
+        and detected != old.category
+        and re.search(r"找|想买|改买|推荐|换成|^搜", text)
+    ):
+        plan.new_topic = True
     if plan.new_topic and plan.action != "browse_by_use":
         old = ShoppingGoal()
+        state.batches.clear()
+        state.edits.clear()
         state.products.clear()
         state.messages.clear()
         state.summary = ""
@@ -199,11 +232,12 @@ def update_goal(state: SessionState, plan: Decision, text: str) -> ShoppingGoal:
             re.I,
         )
     ):
-        goal.max_price = goal.currency = None
+        goal.min_price = goal.max_price = goal.currency = None
         if goal.sort == "price_asc":
             goal.sort = "relevance"
     else:
         if plan.max_price is not None:
+            goal.min_price = plan.min_price
             goal.max_price = plan.max_price
         if (
             (goal.max_price is not None or goal.sort == "price_asc")
@@ -211,7 +245,11 @@ def update_goal(state: SessionState, plan: Decision, text: str) -> ShoppingGoal:
             and (MONEY.search(text) or plan.currency in text.upper())
         ):
             goal.currency = plan.currency
-    if (goal.max_price, goal.currency) != (old.max_price, old.currency):
+    if (goal.min_price, goal.max_price, goal.currency) != (
+        old.min_price,
+        old.max_price,
+        old.currency,
+    ):
         goal.budget_mode = "strict"
     if (
         old.budget_mode == "offer"
@@ -221,6 +259,23 @@ def update_goal(state: SessionState, plan: Decision, text: str) -> ShoppingGoal:
         goal.budget_mode = "strict"
     merge(goal, plan, text, state.turn)
     goal.inferences = [h[:100] for h in plan.hypotheses] if plan.action == "clarify" else []
+    if goal.conditions != old.conditions or (
+        goal.min_price,
+        goal.max_price,
+        goal.currency,
+        goal.min_rating,
+    ) != (old.min_price, old.max_price, old.currency, old.min_rating):
+        state.edits.append(
+            dict(
+                turn=state.turn,
+                text=text[:400],
+                conditions=[c.model_dump() for c in goal.conditions],
+                low=goal.min_price,
+                high=goal.max_price,
+                currency=goal.currency,
+                rating=goal.min_rating,
+            )
+        )
     state.goal = goal
     return goal
 
@@ -241,6 +296,7 @@ clarify：刚表达购买意向，还有一个答案会明显改变选择时，�
 设备会影响接口选择时优先确认设备。
 如果已追问过，用户给了信息且品类明确，就开始找商品。预算可选，只有金额缺少币种才问币种。
 search_products：明确要看商品、给出具体条件、要求换一批或回答了关键问题，就搜索。
+识别要买的主体，区分附属功能。否定特征填 exclude，双重否定表示解除限制。区间预算用 min_price 和 max_price。
 query 使用精简英文品类和关键特征，区分商品和配件，保留型号。用途留在 brief。
 无线、蓝牙、防水、便携、降噪等明确硬条件可用 must wireless、exclude bluetooth 等，
 预算和评分只用独立字段。只填用户新给的数字，其余为 null。美元 USD，人民币 CNY。

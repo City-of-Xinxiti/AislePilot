@@ -80,6 +80,13 @@ def direct(text, state):
             **kw,
         )
 
+    money_only = re.fullmatch(
+        rf"(?:帮我)?(?:找|搜)?(?:个|一款)?(?:{PRODUCT})?[，,]?预算(?:改为|改成)?\d+(?:\.\d+)?[千万]?(?:到\d+(?:\.\d+)?)?(?:{CURRENCY})",
+        s,
+        re.I,
+    )
+    if money_only and query:
+        return make()
     if old.query:
         if re.fullmatch(
             r"(?:第[一二三四五六七八九十0-9]+(?:件|款|个|支|台|把)|头一个)(?:怎么样|有啥特点|有哪些特点|有什么需要注意的|有什么特点|适合我吗|呢|的详情)?",

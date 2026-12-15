@@ -96,6 +96,12 @@ async def collect(model, tools, plan):
             )
         ):
             return []
+        if tools.has_more and (
+            plan.different_products or goal.min_price is not None or tools.status == "empty"
+        ):
+            page += 1
+            emit("decision", action="next_page", page=page)
+            continue
         context = {
             "goal": goal.model_dump(),
             "query": query,
@@ -114,9 +120,13 @@ async def collect(model, tools, plan):
             try:
                 state.products = tools.rejected[:3]
                 details = await tools.get_products(list(range(1, len(state.products) + 1)))
-                if not details:
-                    tools.status = "evidence"
-                return list(details.values())
+                if details:
+                    return list(details.values())
+                tools.status = "evidence"
+                if tools.has_more and tools.remaining:
+                    page += 1
+                    continue
+                return []
             finally:
                 state.products = original
         if step.action == "next_page" and tools.has_more:

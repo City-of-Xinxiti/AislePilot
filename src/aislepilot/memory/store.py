@@ -33,6 +33,7 @@ class ShoppingGoal(ContractModel):
     missing_information: str = ""
     brief: str = ""
     query: str = ""
+    min_price: Price | None = None
     max_price: Price | None = None
     currency: Currency | None = None
     min_rating: float | None = Field(default=None, ge=1, le=5)
@@ -47,6 +48,22 @@ class Preference(ContractModel):
     updated_at: int = Field(default_factory=lambda: int(time.time()))
     expires_at: int | None = None
     confidence: float = 1.0
+
+
+class ProductRef(ContractModel):
+    product_id: str
+    title: str
+    dataset: str
+    record_id: str
+
+    @classmethod
+    def of(cls, p):
+        return cls(
+            product_id=p.product_id,
+            title=p.title,
+            dataset=p.source.dataset,
+            record_id=p.source.record_id,
+        )
 
 
 class SessionState(ContractModel):
@@ -64,6 +81,8 @@ class SessionState(ContractModel):
     summary: str = ""
     asked: list[str] = Field(default_factory=list)
     pending_question: str = ""
+    batches: list[list[ProductRef]] = Field(default_factory=list)
+    edits: list[dict] = Field(default_factory=list)
     products: list[Product] = Field(default_factory=list)
 
     @property

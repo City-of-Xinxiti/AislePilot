@@ -8,6 +8,7 @@ import time
 import httpx
 from pydantic import Field
 
+from aislepilot.agent.claims import grounded, supported_alternative, weight_comparison
 from aislepilot.agent.decision import MONEY
 from aislepilot.events import emit
 from aislepilot.memory.store import SessionState
@@ -81,7 +82,12 @@ def bind_points(comparison, visible, sources, *, checked=None, mic_noise=False):
         if p.currency is None or p.price is None:
             reason = without_price(reason)
         reason = remove_unmeasured_claims(reason)
-        if not reason:
+        if point.field not in ("average_rating", "rating_number") and not grounded(
+            reason, fields[point.field]
+        ):
+            emit("filtered", product_id=p.product_id, reason="claim")
+            continue
+        if not reason or reason in lines:
             continue
         if checked is not None:
             checked[point.index] = p
@@ -203,6 +209,8 @@ async def recommend(
     detail: bool,
     single: bool = True,
 ) -> tuple[str, list[Product]]:
+    if detail and len(candidates) > 1 and re.search("哪个更轻|哪款更轻|比较重量|谁更轻", text):
+        return weight_comparison(candidates.values()), list(candidates.values())
     query = state.goal.query + " " + text + " " + " ".join(c.value for c in state.goal.conditions)
     mic_noise = state.goal.category == "microphone" and bool(
         re.search(r"键盘|噪声|噪音|嘈杂|吵|nois[ey]|keyboard", query + " " + state.goal.brief, re.I)
@@ -267,6 +275,8 @@ async def recommend(
 
     sources = await prepare(visible, True)
     prompt = DETAIL if detail else ADVICE
+    if state.goal.category == "headphones":
+        prompt += "\n用品牌和型号区分耳机，结合通勤、佩戴和连接方式说明取舍。仅根据重量数字或明确轻量描述判断轻便，重量缺失时可直接说未标重量。省略营销中的降噪百分比。直接称呼“你”。"
     if computer_mic:
         prompt += "\n用户用电脑，优先推荐有电脑直连证据的款式。只有 XLR 接口时说清需要音频接口。"
     if mic_noise:
@@ -302,9 +312,50 @@ async def recommend(
         comparison.points.sort(key=lambda p: p.index)
     checked = {}
     reply = bind_points(comparison, visible, sources, checked=checked, mic_noise=mic_noise)
+    products = list(checked.values())
+    if not detail and state.goal.category == "headphones" and not reply:
+        for point in comparison.points:
+            if point.index in visible and point.index not in checked:
+                p = visible[point.index]
+                fallback = supported_alternative(p, state.goal)
+                if fallback:
+                    part, line = fallback
+                    if line in reply:
+                        continue
+                    checked[point.index] = p
+                    emit(
+                        "citation",
+                        product_id=p.product_id,
+                        source=p.source.model_dump(mode="json"),
+                        field=part.field,
+                        excerpt=part.text,
+                        reason=line,
+                    )
+                    reply = line
+                    break
+        products = list(checked.values())
+    if not reply and comparison.points and not detail:
+        for point in comparison.points:
+            if point.index in visible and point.index not in checked:
+                p = visible[point.index]
+                checked[point.index] = p
+                emit(
+                    "citation",
+                    product_id=p.product_id,
+                    source=p.source.model_dump(mode="json"),
+                    field="title",
+                    excerpt=p.title,
+                    reason=p.title[:65],
+                )
+        products = list(checked.values())
+        if products:
+            reply = (
+                "可以先看"
+                + "、".join(f"「{p.title[:65]}」" for p in products)
+                + "。具体配置可在商品详情里核对。"
+            )
     for i, p in visible.items():
         emit("selection", product_id=p.product_id, selected=i in checked)
-    products = list(checked.values())
     if not reply:
         return "这些商品的资料还不足以核实选购理由。你最想确认哪项配置？", []
     if not detail and state.goal.budget_mode == "by_use":

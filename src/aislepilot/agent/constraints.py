@@ -2,6 +2,7 @@
 
 import re
 
+from aislepilot.agent.headphones import WEAR, headband_change, normalize_fit, search_terms
 from aislepilot.memory.store import Constraint
 
 ATTRS = {
@@ -47,6 +48,13 @@ CATEGORIES = {
 
 def category(text):
     text = re.sub(r"\bmics?\b", "microphone", text.lower())
+    if re.search(
+        r"(?:带|含|内置|配有).{0,8}(?:麦克风|话筒|麦).{0,6}(?:耳机|耳麦)|吉他[^，。]{0,10}的耳机|(?:耳机|耳麦).{0,4}(?:带|内置|含)麦|\b(?:headsets?|earbuds?|headphones?) with (?:a )?microphone",
+        text,
+    ):
+        return "headphones"
+    if re.search(r"\b(?:headsets?|earbuds?|earphones?)\b", text):
+        return "headphones"
     return next(
         (en for en, cn in CATEGORIES.items() if re.search(cn + r"|\b" + en + r"s?\b", text)), ""
     )
@@ -100,6 +108,13 @@ def category_only(quote):
 
 def merge(goal, plan, text, turn):
     conditions = {c.value.casefold(): c for c in goal.conditions}
+    for c in conditions.values():
+        if c.kind == "prefer" and re.search(
+            r"^(?:不喜欢|不要|不考虑|讨厌)" + re.escape(ATTRS.get(c.value, c.value)) + r"的?$",
+            c.quote,
+            re.I,
+        ):
+            c.kind = "exclude"
     previous = set(conditions)
     had_conditions = bool(conditions)
     for edit in plan.changes:
@@ -125,22 +140,18 @@ def merge(goal, plan, text, turn):
             start = text.index(edit.quote)
             context = re.split(r"[，,。！!?？]", text[:start])[-1] + edit.quote
             explicit = re.search(
-                r"必须|一定要|只要|不能|不要|拒绝|排除|不接受|不带|不含|禁止|不想要|"
+                r"必须|一定要|只要|不能|不要|不喜欢|不想买|不考虑|讨厌|戴不了|拒绝|排除|不接受|不带|不含|禁止|不想要|"
                 r"\b(?:must|require|need|exclude|without|avoid|no|only)\b",
                 context,
                 re.I,
             )
-            if not explicit and (edit.kind == "exclude" or key not in ATTRS):
-                kind = (
-                    "environment"
-                    if re.search(
-                        r"响|吵|噪|环境|房间|空间|桌面|设备|电脑|手机|键盘|noisy|loud|room|desk|computer",
-                        edit.quote,
-                        re.I,
-                    )
-                    else "prefer"
-                )
-                edit = edit.model_copy(update={"kind": kind})
+            if not explicit and key not in ATTRS:
+                if re.search(
+                    r"响|吵|噪|环境|房间|空间|桌面|设备|电脑|手机|键盘|noisy|loud|room|desk|computer",
+                    edit.quote,
+                    re.I,
+                ):
+                    edit = edit.model_copy(update={"kind": "environment"})
         if edit.kind in ("require", "exclude", "remove") and key in ATTRS:
             if not re.search(re.escape(key) + "|" + ATTRS[key], edit.quote, re.I) and not (
                 edit.kind == "remove"
@@ -153,25 +164,90 @@ def merge(goal, plan, text, turn):
             conditions[key] = edit.model_copy(update={"turn": turn})
     for key, cn in ATTRS.items():
         for match in re.finditer(
-            r"(不要求|取消|不用考虑|不要|排除|必须|一定要|最好|优先|\bmust not|\bexclude|\bwithout|\bmust|\bprefer)"
+            r"(不是不喜欢|不排除|不要求|取消|不用考虑|不要|不喜欢|不想买|不考虑|讨厌|排除|必须|一定要|最好|优先|\bmust not|\bexclude|\bwithout|\bmust|\bprefer)"
             r"\s*(?:支持|有|是|be |have |support )?(" + cn + r"|\b" + key + r"\b)",
             text,
             re.I,
         ):
             prefix = match[1].lower()
-            if prefix in ("不要求", "取消", "不用考虑"):
+            if prefix in ("不是不喜欢", "不排除", "不要求", "取消", "不用考虑"):
                 conditions.pop(key, None)
                 continue
             kind = "require"
-            if prefix in ("不要", "排除", "must not", "exclude", "without"):
+            if prefix in (
+                "不考虑",
+                "讨厌",
+                "不要",
+                "不喜欢",
+                "不想买",
+                "排除",
+                "must not",
+                "exclude",
+                "without",
+            ):
                 kind = "exclude"
             elif prefix in ("最好", "优先", "prefer"):
                 kind = "prefer"
             conditions[key] = Constraint(kind=kind, value=key, quote=match[0], turn=turn)
+    detected = category(text)
+    if (detected or goal.category or category(plan.query)) == "headphones":
+        normalize_fit(conditions, text, turn)
+        for label, attr, kind in [("通勤", "commute", "use"), ("轻便", "lightweight", "prefer")]:
+            if (
+                label in text
+                and not re.search(r"不[^，。]{0,4}" + label, text)
+                and not any(label in c.quote for c in conditions.values())
+            ):
+                conditions[attr] = Constraint(kind=kind, value=attr, quote=label, turn=turn)
+        if re.search(r"不要带麦|不带麦|不用麦克风|不需要麦克风|不用带麦", text):
+            conditions.pop("built-in mic", None)
+            if re.search(r"不要带麦|不带麦", text):
+                conditions["built-in mic"] = Constraint(
+                    kind="exclude", value="built-in mic", quote=text[:180], turn=turn
+                )
+        elif re.search(
+            r"(?:带|含|内置|配有).{0,8}(?:麦克风|话筒|麦)|(?:耳机|耳麦).{0,4}带麦", text
+        ):
+            conditions["built-in mic"] = Constraint(
+                kind="require", value="built-in mic", quote=text[:180], turn=turn
+            )
+        if re.search("入耳|耳塞|半入耳", text) and not re.search(
+            "区别|为什么|怎么样|比较|对比", text
+        ):
+            for k in list(conditions):
+                if re.fullmatch(r"in[ -]?ear(?: headphones?| earphones?)?|earbuds?|入耳式?", k):
+                    del conditions[k]
+            match = re.search(
+                r"(不是不喜欢|不排斥|取消|不要|不喜欢|排除|不想买|不想戴|不想要|不接受|不考虑|讨厌|优先|最好)?(?:半入耳|入耳式?|耳塞)(?:的)?(?:耳机)?(也可以|不要|不喜欢)?",
+                text,
+            )
+            prefix = match[2] or match[1]
+            if prefix not in ("也可以", "不是不喜欢", "不排斥", "取消"):
+                kind = (
+                    "prefer" if prefix in ("优先", "最好") else "exclude" if prefix else "require"
+                )
+                if (
+                    kind == "require"
+                    and "over-ear" in conditions
+                    and conditions["over-ear"].turn < turn
+                    and conditions["over-ear"].kind == "require"
+                ):
+                    del conditions["over-ear"]
+                conditions["in-ear"] = Constraint(
+                    kind=kind, value="in-ear", quote=match[0], turn=turn
+                )
+        change = headband_change(text)
+        if change:
+            # Keep the chosen form in the retrieval request, separate from the base query.
+            goal.query = WEAR.sub(" ", goal.query)
+            goal.query = re.sub(
+                r"\b(?:must|exclude|without|headband)\b", " ", goal.query, flags=re.I
+            )
+            if not re.search(r"入耳|耳塞|earbuds?", text, re.I):
+                goal.query = re.sub(r"\b(?:earbuds?|in[- ]ear)\b", " ", goal.query, flags=re.I)
     goal.conditions = list(conditions.values())
     goal.intent = plan.action
     goal.missing_information = plan.missing if plan.action == "clarify" else ""
-    detected = category(text)
     goal.category = detected or goal.category or category(plan.query)
     if detected and not re.search(r"[A-Za-z]+\d|\d+[A-Za-z]+", text):
         extra = [
@@ -233,6 +309,29 @@ def merge(goal, plan, text, turn):
 
 def query_for(goal, query=None):
     base = catalog_terms(query or goal.query) or goal.category or goal.query
+    base = search_terms(base, goal)
+    if goal.category == "headphones" and any(
+        c.value == "built-in mic" and c.kind == "require" for c in goal.conditions
+    ):
+        base = re.sub(r"\b(?:with (?:a )?)?(?:microphone|mic)\b", " ", base, flags=re.I)
+        if re.fullmatch(
+            r"[\s]*(?:gaming\s+)?headsets?(?:\s+for gaming)?\s*", base, re.I
+        ) and re.search("gaming|游戏", base + goal.brief):
+            base = "gaming headset"
+        if not re.search(r"\b(?:earbuds?|headsets?)\b", base, re.I):
+            base = "gaming headset" if re.search("gaming|游戏", base + goal.brief) else "headset"
+    if goal.category == "headphones" and any(
+        c.value == "built-in mic" and c.kind == "exclude" for c in goal.conditions
+    ):
+        base = re.sub(r"\b(?:with (?:a )?)?(?:microphone|mic)\b", " ", base, flags=re.I)
+    if goal.category == "headphones" and not re.search(
+        r"headphone|headset|earphone|earbud|in.ear|open.ear|bone conduction", base, re.I
+    ):
+        base += " headphones"
+    for c in goal.conditions:
+        if c.kind == "exclude" and c.value.lower() not in RANK:
+            base = re.sub(r"\b" + re.escape(c.value) + r"\b", " ", base, flags=re.I)
+    base = base.strip() or goal.category
     for c in goal.conditions:
         attr = c.value.lower()
         if c.kind == "require" and attr in ATTRS and attr not in RANK:

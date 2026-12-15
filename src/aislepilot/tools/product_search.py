@@ -1,17 +1,21 @@
 """Catalog retrieval, budget diagnosis and product evidence."""
 
 import asyncio
+import re
 
 import httpx
 
 from aislepilot.agent.constraints import query_for
+from aislepilot.agent.headphones import title_key
+from aislepilot.catalog_quality import eligible
 from aislepilot.config import Settings
+from aislepilot.events import emit
 from aislepilot.integrations.rank import RankClient
 from aislepilot.memory.store import SessionState, ShoppingGoal
 from aislepilot.retrieval import retrieve
 from aislepilot.reviews import aggregate
 from aislepilot.schemas.catalog import Product, SearchRequest, SearchResponse
-from aislepilot.verification import violations
+from aislepilot.verification import verify, violations
 
 
 def evidence(item: Product, index: int, *, detail: bool = False, query: str = "") -> dict:
@@ -27,6 +31,12 @@ def evidence(item: Product, index: int, *, detail: bool = False, query: str = ""
 
 
 def matches(item: Product, search: SearchRequest, goal: ShoppingGoal) -> bool:
+    if (
+        goal.min_price is not None
+        and (search.currency or item.currency)
+        and (item.price is None or item.price < goal.min_price)
+    ):
+        return False
     if goal.budget_mode == "by_use" and item.currency and goal.max_price is not None:
         if item.currency != goal.currency or (
             item.price is not None and item.price > goal.max_price
@@ -51,7 +61,7 @@ def search_request(goal: ShoppingGoal, *, by_use: bool = False) -> SearchRequest
         currency=None if by_use else goal.currency,
         min_rating=goal.min_rating,
         sort="relevance" if by_use and goal.sort == "price_asc" else goal.sort,
-        top_k=8,
+        top_k=24 if goal.category == "headphones" else 8,
         per_group_limit=1,
     )
 
@@ -72,6 +82,18 @@ class CatalogTools:
         self.catalog = None
         self.has_more = False
         self.page_strategy = None
+
+    def preference_score(self, item):
+        score = 0
+        for c in self.state.goal.conditions:
+            if c.kind not in ("prefer", "use"):
+                continue
+            attr = c.value.lower()
+            if re.search("轻便|轻巧|lightweight", c.quote + attr):
+                attr = "lightweight"
+            if verify(item, attr).status == "supported":
+                score += 1 / c.priority
+        return score
 
     def observe(self, response):
         if self.catalog and response.catalog_id != self.catalog:
@@ -127,6 +149,12 @@ class CatalogTools:
         self.page_strategy = response.page_strategy
         products = []
         seen = {p.product_id for p in self.state.products} if different_products else set()
+        models = set()
+        if different_products:
+            for batch in self.state.batches:
+                for ref in batch:
+                    seen.add(ref.product_id)
+                    models.add(title_key(ref.title))
         for item in response.items:
             if item.product_id in seen or not matches(item, request, goal):
                 continue
@@ -134,8 +162,16 @@ class CatalogTools:
             if violations(item, goal):
                 self.rejected.append(item)
                 continue
+            model = title_key(item.title)
+            if model in models or not await asyncio.to_thread(eligible, item, goal.category):
+                emit("filtered", product_id=item.product_id, reason="identity")
+                continue
+            models.add(model)
             products.append(item)
         if products:
+            if goal.sort == "relevance":
+                products.sort(key=self.preference_score, reverse=True)
+            products = products[:8]
             self.observations.extend(products)
             self.status = "found"
             return products
@@ -160,8 +196,8 @@ class CatalogTools:
                 goal.budget_mode = "offer"
         return []
 
-    async def get_products(self, indices: list[int]) -> dict[int, Product]:
-        products = self.state.products
+    async def get_products(self, indices: list[int], *, source_products=None) -> dict[int, Product]:
+        products = self.state.products if source_products is None else source_products
         result = {}
         goal = self.state.goal
 
@@ -181,6 +217,8 @@ class CatalogTools:
                     return None
                 raise
             item = response.item
+            if not await asyncio.to_thread(eligible, item, goal.category):
+                return None
             if violations(item, goal) or (
                 goal.query
                 and not matches(

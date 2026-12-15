@@ -10,6 +10,8 @@ import httpx
 
 from aislepilot.agent.constraints import category
 from aislepilot.agent.decision import GUIDE, POLICY, Decision, one_question, update_goal
+from aislepilot.agent.headphones import headband_change, normalize_fit
+from aislepilot.agent.history import remember, resolve
 from aislepilot.agent.planner import collect
 from aislepilot.agent.recommend import clean, recommend
 from aislepilot.agent.routing import (
@@ -97,8 +99,26 @@ class AgentLoop:
             state.recalled = await asyncio.to_thread(
                 relevant_preferences, state.preferences, request.message + " " + state.goal.category
             )
+        if state.goal.category == "headphones":
+            conditions = {c.value.casefold(): c for c in state.goal.conditions}
+            normalize_fit(conditions, "", state.turn)
+            state.goal.conditions = list(conditions.values())
+        if state.products and not state.batches:
+            remember(state, state.products)
+        historical = resolve(state, request.message)
         plan = None
-        if state._resume:
+        if historical is not None:
+            plan = Decision(action="get_product", query=state.goal.query, brief=state.goal.brief)
+        elif state.goal.query and re.fullmatch(
+            r"(?:再|请|帮我)?换(?:一批|几款|一组|其他的)[吧。！ ]*", request.message
+        ):
+            plan = Decision(
+                action="search_products",
+                query=state.goal.query,
+                brief=state.goal.brief,
+                different_products=True,
+            )
+        elif state._resume:
             plan = Decision.model_validate(state._resume)
             emit("resume", stage="understand")
         elif self.settings.fast_path:
@@ -107,7 +127,12 @@ class AgentLoop:
             plan = first_question(request.message, state)
         local = plan is not None
         if plan is None:
-            plan = await self.model.structured(planning_context(state, user), Decision)
+            context = planning_context(state, user)
+            if (category(request.message) or state.goal.category) == "headphones":
+                context[
+                    0
+                ].content += "\n不喜欢、不想要、不接受的特征写入 exclude，头戴式用 over-ear。轻便等期望写入 prefer。"
+            plan = await self.model.structured(context, Decision)
         if (
             self.settings.clarification != "model"
             and acquisition(request.message, state)
@@ -147,13 +172,30 @@ class AgentLoop:
             )
         ):
             plan.action = "search_products"
+        if (
+            (category(request.message) or state.goal.category) == "headphones"
+            and headband_change(request.message)
+            and plan.action in ("advise", "clarify", "recommendations")
+            and state.turn
+            and not re.search("为什么|区别|怎么用|算了|别找", request.message)
+        ):
+            plan.action = "search_products"
         state._checkpoint = plan.model_dump(mode="json")
-        goal = update_goal(state, plan, request.message)
+        if historical is not None:
+            state.turn += 1
+            goal = state.goal
+        else:
+            goal = update_goal(state, plan, request.message)
         emit("plan", action=plan.action, new_topic=plan.new_topic)
         tools = CatalogTools(self.rank, state, self.settings)
         products = []
         action = plan.action
-        if (goal.max_price is not None or goal.sort == "price_asc") and not goal.currency:
+        if all(
+            any(c.kind == "require" and c.value == attr for c in goal.conditions)
+            for attr in ("over-ear", "in-ear")
+        ):
+            reply = "头戴式和入耳式是两种不同的佩戴方式。你更想看哪一种？"
+        elif (goal.max_price is not None or goal.sort == "price_asc") and not goal.currency:
             reply = "你希望用哪种货币筛选价格？"
         elif action == "browse_by_use" and goal.budget_mode != "by_use":
             reply = "我会继续按你的预算筛选。还有哪些条件可以调整？"
@@ -228,11 +270,16 @@ class AgentLoop:
                 or plan.indices
                 or list(range(1, len(state.products) + 1))
             )
-            if not indices or any(i < 1 or i > len(state.products) for i in indices):
+            if historical is not None:
+                indices = list(range(1, len(historical) + 1))
+            if not indices or any(
+                i < 1 or i > len(historical if historical is not None else state.products)
+                for i in indices
+            ):
                 reply = "你指的是哪一款？发一下商品名或列表里的序号就行。"
             else:
                 emit("status", text="正在查询商品详情")
-                details = await tools.get_products(indices)
+                details = await tools.get_products(indices, source_products=historical)
                 if len(details) != len(set(indices)):
                     reply = "有商品的详情暂时无法确认。要按原来的要求重新找几款吗？"
                 else:
@@ -262,7 +309,9 @@ class AgentLoop:
                 )
             else:
                 reply = empty_reply(tools)
-            state.products = products
+            if products:
+                state.products = products
+                remember(state, products)
         if products:
             request_goal = (
                 goal if goal.query else goal.model_copy(update={"query": "recommendations"})
