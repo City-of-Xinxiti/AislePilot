@@ -39,6 +39,7 @@ def outcomes(folder):
             passed=passed,
             failed=failures,
             catalogs=catalogs,
+            shown=[len(r.get("reply", {}).get("products", [])) for r in row["results"]],
         )
     return rows
 
@@ -47,6 +48,7 @@ def compare(left, right):
     a, b = outcomes(left), outcomes(right)
     groups = defaultdict(list)
     changes = []
+    coverage = []
     shared = sorted(a.keys() & b.keys())
     if not shared:
         raise ValueError("No shared observations")
@@ -56,6 +58,9 @@ def compare(left, right):
             raise ValueError(f"Task content changed for {key}")
         if x["catalogs"] and y["catalogs"] and x["catalogs"] != y["catalogs"]:
             raise ValueError(f"Catalog changed for {key}")
+        for i, (old, new) in enumerate(zip(x["shown"], y["shown"], strict=False), 1):
+            if bool(old) != bool(new):
+                coverage.append(dict(id=key[0], run=key[1], turn=i, before=old, after=new))
         for group in ("all", x["task"]["split"], x["task"]["group"]):
             groups[group].append((x["passed"], y["passed"]))
         if x["passed"] != y["passed"]:
@@ -76,6 +81,7 @@ def compare(left, right):
         only_candidate=len(b) - len(shared),
         groups=summary,
         changes=changes,
+        coverage_changes=coverage,
     )
 
 
@@ -99,6 +105,9 @@ def write(left, right):
     for item in result["changes"]:
         notes = ["、".join(item[k]) or "通过" for k in ("before", "after")]
         lines.append(f"- {item['id']} 第 {item['run'] + 1} 次 {' → '.join(notes)}")
+    lines += ["", "## 商品有无变化", ""]
+    for row in result["coverage_changes"]:
+        lines.append(f"- {row['id']} 第 {row['turn']} 轮 {row['before']} → {row['after']} 件")
     (right / "comparison.md").write_text("\n".join(lines) + "\n", encoding="utf8")
     return result["groups"]["all"]
 

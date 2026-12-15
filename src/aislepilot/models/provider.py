@@ -16,6 +16,8 @@ class OllamaModelClient:
     def __init__(self, settings: Settings) -> None:
         self.base_url = str(settings.ollama_base_url).rstrip("/")
         self.model_name = settings.model_name
+        self.keep_alive = settings.keep_alive
+        self.router_model = settings.router_model
         self.timeout_seconds = settings.model_timeout_seconds
 
     async def structured[T: BaseModel](
@@ -27,7 +29,13 @@ class OllamaModelClient:
             prompt = (messages[0].content or "") + "\n" + prompt
             messages = messages[1:]
         turn = await self._chat(
-            [ConversationMessage(role="system", content=prompt), *messages], {"format": shape}
+            [ConversationMessage(role="system", content=prompt), *messages],
+            {
+                "format": shape,
+                "model": self.router_model
+                if self.router_model and schema.__name__ in ("Decision", "NextStep")
+                else self.model_name,
+            },
         )
         try:
             return schema.model_validate_json(turn.content or "", strict=True)
@@ -44,6 +52,7 @@ class OllamaModelClient:
     async def stream_answer(self, messages):
         payload = {
             "model": self.model_name,
+            "keep_alive": self.keep_alive,
             "stream": True,
             "think": False,
             "options": {"temperature": 0.1, "num_ctx": 8192, "num_predict": 768},
@@ -86,6 +95,7 @@ class OllamaModelClient:
     async def _chat(self, messages: Sequence[ConversationMessage], options: dict) -> ModelTurn:
         payload = {
             "model": self.model_name,
+            "keep_alive": self.keep_alive,
             "stream": False,
             "think": False,
             "options": {"temperature": 0.1, "num_ctx": 8192, "num_predict": 768},

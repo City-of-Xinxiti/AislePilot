@@ -1,8 +1,10 @@
 """Decide, retrieve, compare, and remember what the shopper actually saw."""
 
+import asyncio
 import json
 import logging
 import re
+import time
 
 import httpx
 
@@ -10,11 +12,20 @@ from aislepilot.agent.constraints import category
 from aislepilot.agent.decision import GUIDE, POLICY, Decision, one_question, update_goal
 from aislepilot.agent.planner import collect
 from aislepilot.agent.recommend import clean, recommend
+from aislepilot.agent.routing import (
+    acquisition,
+    dimension,
+    direct,
+    first_question,
+    focus,
+    guided_choice,
+)
 from aislepilot.config import Settings
 from aislepilot.events import emit, streaming
 from aislepilot.integrations.rank import RankClient
 from aislepilot.memory.store import SessionState
 from aislepilot.models.base import ModelClient
+from aislepilot.retrieval import relevant_preferences
 from aislepilot.schemas.chat import ChatRequest, ChatResponse, ConversationMessage
 from aislepilot.tools.product_search import CatalogTools, search_request
 from aislepilot.verification import verify_cards
@@ -25,7 +36,8 @@ logger = logging.getLogger("aislepilot")
 def planning_context(state: SessionState, user: ConversationMessage) -> list[ConversationMessage]:
     context = {
         "goal": state.goal.model_dump(exclude_none=True),
-        "confirmed_preferences": state.preferences,
+        "earlier_requests": state.summary,
+        "confirmed_preferences": state.applicable_preferences,
         "last_question": state.pending_question,
         "displayed": [
             {"index": i, "title": p.title[:140]} for i, p in enumerate(state.products, 1)
@@ -50,6 +62,16 @@ def empty_reply(tools: CatalogTools) -> str:
         return "这组筛选条件暂时无法组合查询。可以告诉我商品名和型号吗？"
     if tools.status == "evidence":
         return "商品资料里缺少能确认这些要求的信息。你有想核对的具体型号吗？"
+    exact = next(
+        (
+            c
+            for c in goal.conditions
+            if c.kind == "require" and re.match(r"^(?:型号|model\b)", c.quote, re.I)
+        ),
+        None,
+    )
+    if exact:
+        return f"没找到型号为 {exact.value} 的商品。要保留其他要求，看看相近型号吗？"
     if tools.suggestions:
         return f"这次没找到完全匹配的商品。要试试搜「{tools.suggestions[0]}」吗？"
     if goal.min_rating is not None:
@@ -70,7 +92,36 @@ class AgentLoop:
     async def run(self, request: ChatRequest, state: SessionState) -> ChatResponse:
         user = ConversationMessage(role="user", content=request.message)
         emit("status", text="正在整理选购条件")
-        plan = await self.model.structured(planning_context(state, user), Decision)
+        start = time.perf_counter()
+        if state.preferences:
+            state.recalled = await asyncio.to_thread(
+                relevant_preferences, state.preferences, request.message + " " + state.goal.category
+            )
+        plan = None
+        if state._resume:
+            plan = Decision.model_validate(state._resume)
+            emit("resume", stage="understand")
+        elif self.settings.fast_path:
+            plan = direct(request.message, state)
+        if plan is None and self.settings.fast_path and self.settings.clarification != "model":
+            plan = first_question(request.message, state)
+        local = plan is not None
+        if plan is None:
+            plan = await self.model.structured(planning_context(state, user), Decision)
+        if (
+            self.settings.clarification != "model"
+            and acquisition(request.message, state)
+            and plan.action in ("advise", "search_products")
+            and plan.max_price is None
+            and plan.min_rating is None
+        ):
+            plan.action = "clarify"
+        emit(
+            "phase",
+            stage="understand",
+            duration=round((time.perf_counter() - start) * 1000),
+            local=local,
+        )
         explicit_search = re.search(
             r"(?:^find\b|^show me\b|帮我找|给我看|搜一下|找几款|^找\S|直接推荐|列出|^(?:改成|改为|换成|预算改|评分改))",
             request.message,
@@ -79,6 +130,7 @@ class AgentLoop:
         if (
             plan.action == "search_products"
             and not state.turn
+            and self.settings.clarification != "model"
             and not explicit_search
             and re.search(r"新手|刚开始|刚入门|初学|beginner", request.message, re.I)
             and re.search(r"想买|想挑|想选|怎么选|how to choose", request.message, re.I)
@@ -95,7 +147,9 @@ class AgentLoop:
             )
         ):
             plan.action = "search_products"
+        state._checkpoint = plan.model_dump(mode="json")
         goal = update_goal(state, plan, request.message)
+        emit("plan", action=plan.action, new_topic=plan.new_topic)
         tools = CatalogTools(self.rank, state, self.settings)
         products = []
         action = plan.action
@@ -112,12 +166,54 @@ class AgentLoop:
                     "只谈选购方法，具体商品和报价需要先检索。简洁自然，省略开场白。"
                 )
             )
+            choice = None
+            if action == "clarify":
+                sample = []
+                if (
+                    self.settings.clarification == "gain"
+                    and not state.products
+                    and goal.query
+                    and not goal.max_price
+                ):
+                    try:
+                        sample = await tools.search_products()
+                    except (httpx.HTTPError, TimeoutError):
+                        sample = []
+                pick = focus(state, self.settings.clarification, sample)
+                if self.settings.clarification in ("hybrid", "rules"):
+                    choice = guided_choice(state, request.message)
+                    key, guide = dimension(state, request.message)
+                    if key:
+                        pick = key
+                        instruction += "\n本轮选购重点：" + guide
+                if choice:
+                    pick = choice[0]
+                emit(
+                    "clarification",
+                    strategy=self.settings.clarification,
+                    attribute=pick,
+                    sample_size=len(sample or state.products),
+                )
+                instruction += "\n结合当前需求和已经回答的内容，回答后只问一个问题。" + json.dumps(
+                    {
+                        "goal": goal.model_dump(exclude_none=True),
+                        "asked": state.asked,
+                        "consider": pick,
+                    },
+                    ensure_ascii=False,
+                )
+                if pick:
+                    state.asked = (state.asked + [pick])[-8:]
+                if pick == "device":
+                    instruction += "先说明麦克风的摆位和拾音方向如何帮助主要用途，再确认连接设备。等用户回答后再谈接口。"
             messages = [
                 ConversationMessage(role="system", content=instruction),
                 *state.messages,
                 user,
             ]
-            if streaming.get() and hasattr(self.model, "stream_answer"):
+            if choice:
+                reply = choice[1]
+            elif streaming.get() and hasattr(self.model, "stream_answer"):
                 reply = clean(await self.model.stream_answer(messages))
             else:
                 reply = clean((await self.model.generate(messages, [])).content or "")
@@ -141,16 +237,28 @@ class AgentLoop:
                     reply = "有商品的详情暂时无法确认。要按原来的要求重新找几款吗？"
                 else:
                     reply, products = await recommend(
-                        self.model, state, request.message, details, detail=True
+                        self.model,
+                        state,
+                        request.message,
+                        details,
+                        detail=True,
+                        single=self.settings.single_pass,
                     )
         elif not goal.query and not (action == "recommendations" and state.visitor):
             reply = "你主要想用它做什么？"
         else:
+            start = time.perf_counter()
             candidates = await collect(self.model, tools, plan)
+            emit("phase", stage="catalog", duration=round((time.perf_counter() - start) * 1000))
             if candidates:
                 emit("status", text="正在比较候选商品")
                 reply, products = await recommend(
-                    self.model, state, request.message, dict(enumerate(candidates, 1)), detail=False
+                    self.model,
+                    state,
+                    request.message,
+                    dict(enumerate(candidates, 1)),
+                    detail=False,
+                    single=self.settings.single_pass,
                 )
             else:
                 reply = empty_reply(tools)

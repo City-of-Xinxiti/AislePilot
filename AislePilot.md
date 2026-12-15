@@ -26,14 +26,14 @@ P0 完成单工具闭环；P1 建设多轮、证据、评估和主要训练能�
 
 | 能力 | 当前实现 | 验证入口 |
 | --- | --- | --- |
-| 任务与评估 | 100 个任务，支持自定义分集、重复执行、轨迹重放、人工评分和成对比较 | `evaluation/runner.py`、`evaluation/compare.py` |
+| 任务与评估 | 100 个固定任务和 50 个口语盲测任务，支持自定义分集、重复执行、轨迹重放、人工评分和成对比较 | `evaluation/runner.py`、`evaluation/compare.py` |
 | 需求与状态 | 本地 Qwen 结构化决策，条件原文与优先级，预算确认和多轮修订 | `agent/decision.py`、`agent/constraints.py` |
-| 工具与流程 | 搜索、详情、个性化推荐，观察后改写、翻页、补查或停止 | `agent/planner.py`、`tools/product_search.py` |
+| 工具与流程 | 搜索、详情、个性化推荐、MCP 商品比较和失败后复用决策，观察后改写、翻页、补查或停止 | `agent/planner.py`、`tools/product_search.py` |
 | 商品与评价 | 核对记录身份和硬条件，分段检索和推荐理由引用，选配向量、交叉编码器和评论索引 | `verification.py`、`retrieval.py`、`reviews.py` |
-| 记忆与交互 | 访客会话保存在 SQLite，明确授权的购物偏好，原页面接收流式回复 | `memory/store.py`、`api/routes.py`、前端与 Go 网关 |
+| 记忆与交互 | 访客会话保存在 SQLite，可编辑、可过期的购物偏好和会话删除，原页面接收流式回复 | `memory/store.py`、`api/routes.py`、前端与 Go 网关 |
 | 离线实验 | 模拟购物环境、小型工具策略、奖励与偏好训练、表格强化学习、本地 Qwen 适配器训练入口 | `training/`、`tests/test_finetune.py` |
 
-[评估和训练操作](docs/evaluation.md)说明指标、运行命令与实验边界。后续章节描述目标架构和实验设计。线上模型采用 Ollama 提供的本地 Qwen，实验权重独立保存。
+[本轮实现与实测](docs/phase2.md)记录需求路由、性能、盲测和训练结果。[评估和训练操作](docs/evaluation.md)说明指标、运行命令与实验边界。后续章节描述目标架构和实验设计。线上模型采用 Ollama 提供的本地 Qwen，实验权重独立保存。
 
 ## 3. 业务规则与需求表示
 

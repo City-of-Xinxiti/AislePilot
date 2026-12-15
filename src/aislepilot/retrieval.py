@@ -9,7 +9,7 @@ from aislepilot.verification import chunks
 
 
 @lru_cache(maxsize=2)
-def encoder(path):
+def encoder(path, version):
     import onnxruntime as ort
     from tokenizers import Tokenizer
 
@@ -23,10 +23,19 @@ def encoder(path):
     return tokenizer, session
 
 
+def model_version(path):
+    if not path:
+        return None
+    return tuple(
+        (Path(path) / file).stat().st_mtime_ns
+        for file in ("tokenizer.json", "onnx/model_quantized.onnx")
+    )
+
+
 def infer(path, texts):
     import numpy as np
 
-    tokenizer, session = encoder(path)
+    tokenizer, session = encoder(path, model_version(path))
     tokens = tokenizer.encode_batch(texts)
     feed = {
         k: np.asarray([getattr(t, v) for t in tokens], dtype=np.int64)
@@ -44,29 +53,46 @@ def infer(path, texts):
     return values
 
 
+@lru_cache(maxsize=256)
+def document_vectors(path, version, texts):
+    return infer(path, list(texts))
+
+
+def relevant_preferences(texts, query, limit=5):
+    path = os.getenv("PILOT_EMBEDDING_DIR")
+    if len(texts) <= limit or not path:
+        return texts[-limit:]
+    vectors = infer(path, [query, *texts])
+    scores = vectors[1:] @ vectors[0]
+    order = sorted(range(len(texts)), key=lambda i: (float(scores[i]), i), reverse=True)
+    return [texts[i] for i in sorted(order[:limit])]
+
+
 def retrieve(p, query, limit=5):
+    dense = os.getenv("PILOT_EMBEDDING_DIR")
+    cross = os.getenv("PILOT_CROSS_ENCODER_DIR")
     return rank_chunks(
         tuple(chunks(p))[:64],
         query,
         limit,
-        os.getenv("PILOT_EMBEDDING_DIR"),
-        os.getenv("PILOT_CROSS_ENCODER_DIR"),
+        dense,
+        cross,
+        model_version(dense),
+        model_version(cross),
     )
 
 
 @lru_cache(maxsize=128)
-def rank_chunks(records, query, limit, dense, cross):
+def rank_chunks(records, query, limit, dense, cross, dense_version, cross_version):
     sources = list(records)
     terms = set(re.findall(r"\w+", query.casefold()))
 
     def overlap(s):
         return len(terms.intersection(re.findall(r"\w+", s.text.casefold())))
 
-    sources.sort(key=overlap, reverse=True)
-    sources = sources[:16]
     if dense and sources:
-        vectors = infer(dense, [query] + [s.text for s in sources])
-        score = vectors[1:] @ vectors[0]
+        vectors = document_vectors(dense, dense_version, tuple(s.text for s in sources))
+        score = vectors @ infer(dense, [query])[0]
         sources = [
             sources[i]
             for i in sorted(
@@ -75,6 +101,9 @@ def rank_chunks(records, query, limit, dense, cross):
                 reverse=True,
             )
         ]
+    else:
+        sources.sort(key=overlap, reverse=True)
+    sources = sources[:16]
     if cross and sources:
         scores = infer(cross, [(query, s.text) for s in sources])
         sources = [

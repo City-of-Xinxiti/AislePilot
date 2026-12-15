@@ -28,10 +28,19 @@ def valid_citations(cards, steps):
             return False
         passages = {piece.field: piece.text for piece in chunks(item)}
         passages["title"] = item.title
+        for field in ("average_rating", "rating_number"):
+            value = getattr(item, field)
+            if value is not None:
+                passages[field] = str(value)
         excerpt = citation.get("excerpt")
+        if (
+            citation["field"] in ("average_rating", "rating_number")
+            and passages.get(citation["field"]) != excerpt
+        ):
+            return False
         if not excerpt or not passages.get(citation["field"], "").startswith(excerpt):
             return False
-    return bool(citations)
+    return bool(citations) and set(records) == {key(c) for c in citations}
 
 
 def checks(expected, observed, previous):
@@ -41,7 +50,10 @@ def checks(expected, observed, previous):
     events = observed["events"]
     reply = observed["reply"]
     cards = reply["products"]
-    decision = events[0].get("result", {})
+    decision = next(
+        (st for st in observed.get("steps", []) if st["name"] == "plan"),
+        events[0].get("result", {}) if events else {},
+    )
     calls = [
         e for e in events if e["name"] in ("get_product", "search_products", "recommendations")
     ]
@@ -58,6 +70,10 @@ def checks(expected, observed, previous):
         results["category"] = all(
             w.rstrip("s") in re.sub(r"\bmic\b", "microphone", goal["query"].lower())
             for w in expected["category"].split()
+        )
+    if "removed" in expected:
+        results["removed"] = not any(
+            c["value"].lower() == expected["removed"] for c in goal.get("conditions", [])
         )
     if expected.get("new"):
         results["topic"] = decision.get("new_topic", False)
@@ -132,6 +148,8 @@ def report(folder):
     costs = Counter()
     outcomes = {}
     usage_turns = 0
+    phases = {}
+    local = 0
     for row in rows:
         previous = []
         passed = len(row["results"]) == len(row["turns"])
@@ -140,6 +158,9 @@ def report(folder):
             latency.append(result["ms"])
             usage_turns += any(step["name"] == "usage" for step in result.get("steps", []))
             for step in result.get("steps", []):
+                if step["name"] == "phase":
+                    phases.setdefault(step["stage"], []).append(step["duration"])
+                    local += int(step.get("local", False))
                 if step["name"] == "usage":
                     costs["input_tokens"] += step["prompt"] or 0
                     costs["output_tokens"] += step["completion"] or 0
@@ -210,6 +231,16 @@ def report(folder):
     summary = dict(
         turns=len(latency),
         token_usage_turns=usage_turns,
+        model_calls_per_turn=round(totals["model_calls"] / len(latency), 3) if latency else None,
+        local_decisions=local,
+        phases={
+            k: {
+                "n": len(v),
+                "p50_ms": sorted(v)[math.ceil(len(v) * 0.5) - 1],
+                "p95_ms": sorted(v)[math.ceil(len(v) * 0.95) - 1],
+            }
+            for k, v in phases.items()
+        },
         total=totals,
         per_success={
             k: round(v / success["all"], 2) if success["all"] else None for k, v in totals.items()
@@ -268,7 +299,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("folder", type=Path)
     parser.add_argument("--report", action="store_true")
-    parser.add_argument("--split", choices=["dev", "holdout"])
+    parser.add_argument("--split", choices=["dev", "holdout", "blind"])
     parser.add_argument("--ids", nargs="+")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--snapshot", type=Path)
@@ -281,7 +312,9 @@ if __name__ == "__main__":
             rank = Snapshot(args.snapshot)
         rows = [
             t
-            for t in tasks()
+            for t in (
+                load(Path(__file__).with_name("blind.jsonl")) if args.split == "blind" else tasks()
+            )
             if (not args.split or t["split"] == args.split)
             and (not args.ids or t["id"] in args.ids)
         ]

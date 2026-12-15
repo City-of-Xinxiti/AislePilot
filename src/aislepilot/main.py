@@ -28,8 +28,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_credentials=False,
-        allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type", "X-Aisle-Visitor"],
+        allow_methods=["GET", "POST", "DELETE", "PATCH"],
+        allow_headers=["Content-Type", "X-Aisle-Visitor", "Idempotency-Key"],
         expose_headers=["X-Request-ID"],
     )
 

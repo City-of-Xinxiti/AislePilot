@@ -18,6 +18,9 @@ class Decision(ContractModel):
     query: str = Field(description="英文商品名和关键属性，延续原品类时可留空", max_length=256)
     changes: list[Constraint] = Field(default_factory=list, max_length=12)
     missing: str = ""
+    hypotheses: list[str] = Field(
+        default_factory=list, max_length=3, description="待确认的推断，仅用于提问"
+    )
     new_topic: bool = False
     max_price: Price | None = None
     currency: Currency | None = None
@@ -32,16 +35,40 @@ class Decision(ContractModel):
 
 
 MONEY = re.compile(
-    r"[$€£¥￥]|美元|美金|欧元|英镑|人民币|日元|港币|港元|\d\s*元|"
+    r"[$€£¥￥]|美元|美金|欧元|英镑|人民币|日元|港币|港元|(?:\d|[一二三四五六七八九十百千万两])\s*(?:元|块)|"
     r"(?<![a-z])(?:USD|CNY|EUR|GBP|RMB|HKD|JPY|dollars?|euros?|pounds?|yuan)(?![a-z])",
     re.I,
 )
 
 
+def chinese_amount(value):
+    digits = {c: i for i, c in enumerate("零一二三四五六七八九")}
+    digits.update({"两": 2, "〇": 0})
+    units = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+    total = section = current = 0
+    for char in value:
+        if char in digits:
+            current = current * 10 + digits[char]
+        elif char == "万":
+            total += (section + current or 1) * 10000
+            section = current = 0
+        else:
+            section += (current or 1) * units[char]
+            current = 0
+    if len(value) > 1 and value[-2] in "百千万" and value[-1] in digits:
+        current *= units[value[-2]] // 10
+    return total + section + current
+
+
 def ground_numbers(plan: Decision, text: str) -> None:
     """Keep edits tied to the current turn, with separate rating and price spans."""
     number = r"\d+(?:\.\d+)?"
-    text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
+    text = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", text)
+    text = re.sub(
+        r"[零〇一二三四五六七八九十百千万两]+(?=美元|元|块|美金|欧元|人民币|以内|左右)",
+        lambda m: str(chinese_amount(m[0])),
+        text,
+    )
     rating = re.compile(
         rf"(?:评分|星级|rating)\s*(?:至少|不低于|改成|为|at least|>=)?\s*({number})"
         rf"|({number})\s*(?:分(?!钟)|星|stars?\b)",
@@ -53,14 +80,44 @@ def ground_numbers(plan: Decision, text: str) -> None:
     elif plan.min_rating is not None and not re.search(r"评分|星|rating|分", text, re.I):
         plan.min_rating = None
     remaining = rating.sub("", text)
-    if (
-        plan.max_price is not None
-        and plan.max_price
-        not in [
-            float(v) for v in re.findall(rf"(?<![a-zA-Z0-9.]){number}(?![\da-zA-Z.])", remaining)
-        ]
-        and not re.search(r"[一二三四五六七八九十百千万两]+(?:元|美元|块|以内|左右)", remaining)
+    explicit = list(
+        re.finditer(
+            rf"(?:预算(?:是|最多|改成|改为|调到)?|最多花|价格(?:不超过|上限|控制在))\s*({number})(?![\d.])",
+            remaining,
+        )
+    )
+    if len(explicit) == 1 and not re.search(
+        r"取消|撤销|不看|(?:到|至|[-~])\s*\d+(?:元|块|美元)?\s*(?:到|至)|[-~至]\s*\d|\d\s*到\s*\d",
+        remaining,
     ):
+        plan.max_price = float(explicit[0][1])
+    currency = {
+        "美元": "USD",
+        "美金": "USD",
+        "欧元": "EUR",
+        "日元": "JPY",
+        "英镑": "GBP",
+        "人民币": "CNY",
+        "港元": "HKD",
+        "港币": "HKD",
+        "块": "CNY",
+        "元": "CNY",
+    }
+    currencies = {
+        currency[m[0]]
+        for m in re.finditer(r"美元|美金|欧元|日元|英镑|人民币|港元|港币|(?<=\d)[块元]", remaining)
+    }
+    if len(currencies) == 1:
+        plan.currency = currencies.pop()
+    remaining = re.sub(
+        r"(?<=\d)(?:USD|CNY|EUR|GBP|HKD|JPY|RMB)|(?:USD|CNY|EUR|GBP|HKD|JPY|RMB)(?=\d)",
+        " ",
+        remaining,
+        flags=re.I,
+    )
+    if plan.max_price is not None and plan.max_price not in [
+        float(v) for v in re.findall(rf"(?<![a-zA-Z0-9.]){number}(?![\da-zA-Z.])", remaining)
+    ]:
         plan.max_price = None
 
 
@@ -91,6 +148,8 @@ def update_goal(state: SessionState, plan: Decision, text: str) -> ShoppingGoal:
         old = ShoppingGoal()
         state.products.clear()
         state.messages.clear()
+        state.summary = ""
+        state.asked.clear()
     goal = old.model_copy(deep=True)
     goal.brief = old.brief or text[:500]
     goal.query = plan.query.strip() or old.query
@@ -161,6 +220,7 @@ def update_goal(state: SessionState, plan: Decision, text: str) -> ShoppingGoal:
     ):
         goal.budget_mode = "strict"
     merge(goal, plan, text, state.turn)
+    goal.inferences = [h[:100] for h in plan.hypotheses] if plan.action == "clarify" else []
     state.goal = goal
     return goal
 
@@ -205,4 +265,5 @@ GUIDE = """你在帮朋友挑商品。像用户一样说话，不用标题、列
 涉及兼容性时，设备未知就问“你打算接在哪台设备上用？”别提前假设是电脑或承诺驱动兼容。
 要说清设计和使用方式如何影响结果。接口、驱动和配件要等设备确定后再判断。
 例如单人语音和录歌可以先看能靠近嘴边摆放的心形指向麦克风，靠近说话能提高人声相对背景声的比例，正面对人时背面拾音较弱。避免泛泛地要求降噪。
+选择能实际改变候选商品的问题。如果用户已说明使用地点或频率，接着确认影响兼容或使用的限制。区分设计特点和实际感受，省略未经验证的功能或效果承诺。
 直接给出两三句自然的回复，省略‘音质好、体验好、建议综合考虑’等空话。"""

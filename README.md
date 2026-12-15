@@ -59,6 +59,8 @@ python -m uvicorn aislepilot.main:app --host 127.0.0.1 --port 8002
 
 ## 配置和实现
 
+[对话优化与训练实测](docs/phase2.md)介绍快速路由、商品证据、MCP、偏好接口、重试和评估命令。
+
 从启动目录的 `.env` 读取配置，进程环境变量优先。默认值见 [.env.example](.env.example)。本机直连 Rank 使用 `PILOT_RANK_BASE_URL=http://127.0.0.1:8001`。经带签名的网关访问 Rank 时可设置为网关的 `/api/rank` 地址。
 
 [执行流程](docs/learning-tasks.md)介绍模型、工具、会话和 Agent 循环。[本地实测](docs/pilot-results.md)记录基线、候选版与修复复测。[评估和训练](docs/evaluation.md)给出固定任务、回放、评论索引、检索配置和离线训练命令。[开发指南](AislePilot.md)记录完整规划。

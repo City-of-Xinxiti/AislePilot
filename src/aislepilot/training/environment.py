@@ -1,5 +1,7 @@
 """Generated shopping tasks with observable changes, strict budgets and held-out families."""
 
+import argparse
+import hashlib
 import json
 import random
 from pathlib import Path
@@ -128,10 +130,12 @@ class ShoppingEnv:
         return env.observation(), reward, terminated, truncated, info
 
 
-def generate():
-    for n in range(1000):
+def generate(per_family=100):
+    if per_family < 1:
+        raise ValueError("Choose a positive family size")
+    for n in range(per_family * len(FAMILIES)):
         rng = random.Random(n)
-        family = n // 100
+        family = n // per_family
         budget = rng.randint(30, 500)
         ask = bool(n % 2)
         partial = bool((n // 2) % 2)
@@ -140,7 +144,7 @@ def generate():
             + f"，预算{budget}"
             + ("" if ask else "美元")
             + "，必须兼容设备"
-            + str(n % 100)
+            + str(n % per_family)
         )
         task = {
             "id": n,
@@ -180,13 +184,64 @@ def generate():
         yield {**task, "trajectory": trajectory}
 
 
-def export(folder: Path):
+def export(folder: Path, per_family=100):
     folder.mkdir(parents=True, exist_ok=True)
-    rows = list(generate())
-    assert len({t["text"] for t in rows}) == 1000
+    rows = list(generate(per_family))
+    assert len({t["text"] for t in rows}) == len(rows)
     for split in ("train", "test"):
         with (folder / f"{split}.jsonl").open("w", encoding="utf8") as out:
             for row in rows:
                 if row["split"] == split:
                     out.write(json.dumps(row, ensure_ascii=False) + "\n")
     return rows
+
+
+def dataset(folder: Path, per_family=375, pairs=1000):
+    rows = export(folder, per_family)
+    train = [r for r in rows if r["split"] == "train"]
+    rng = random.Random(42)
+    if pairs > len(train) or pairs < 1:
+        raise ValueError("Choose up to one preference per training scenario")
+    with (folder / "preferences.jsonl").open("w", encoding="utf8") as out:
+        for source in rng.sample(train, pairs):
+            trajectory = source["trajectory"]
+            index = rng.randrange(len(trajectory))
+            step = trajectory[index]
+            env = Episode(source)
+            for prev in trajectory[:index]:
+                env.step(prev["chosen"])
+            if (
+                env.observation() != step["observation"]
+                or env.step(step["rejected"]) >= step["reward"]
+            ):
+                raise ValueError("Invalid preference pair")
+            out.write(
+                json.dumps(
+                    {"id": source["id"], "split": "train", "step": index, "trajectory": [step]},
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+    info = {
+        "generator": "shopping-env-v2",
+        "seed": 42,
+        "source": "synthetic",
+        "per_family": per_family,
+        "training_tasks": len(train),
+        "test_tasks": len(rows) - len(train),
+        "preferences": pairs,
+        "files": {
+            name: hashlib.sha256((folder / name).read_bytes()).hexdigest()
+            for name in ("train.jsonl", "test.jsonl", "preferences.jsonl")
+        },
+    }
+    (folder / "manifest.json").write_text(json.dumps(info, indent=2), encoding="utf8")
+    return info
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--per-family", type=int, default=375)
+    parser.add_argument("--pairs", type=int, default=1000)
+    print(dataset(**vars(parser.parse_args())))

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import time
 
 import httpx
 from pydantic import Field
@@ -14,6 +15,7 @@ from aislepilot.models.base import ModelClient
 from aislepilot.schemas.catalog import ContractModel, NonEmptyText, Product
 from aislepilot.schemas.chat import ConversationMessage
 from aislepilot.tools.product_search import evidence
+from aislepilot.verification import verify
 
 
 class Shortlist(ContractModel):
@@ -27,6 +29,13 @@ class RecommendationPoint(ContractModel):
     reason: NonEmptyText = Field(description="用用户语言解释这项设计如何帮助用户，限一两句话")
 
 
+class Selection(ContractModel):
+    points: list[RecommendationPoint] = Field(
+        max_length=3, description="首选在前，备选需要有实际差异。没有匹配项时返回空列表"
+    )
+    gap: str = Field(default="", description="全部不合适时简述缺少的条件")
+
+
 class Comparison(ContractModel):
     points: list[RecommendationPoint] = Field(min_length=1, max_length=3)
 
@@ -34,14 +43,22 @@ class Comparison(ContractModel):
 def bind_points(comparison, visible, sources, *, checked=None, mic_noise=False):
     lines = []
     cited = set()
-    for point in sorted(comparison.points, key=lambda p: p.index):
+    for point in comparison.points:
         if point.index not in visible or point.index in cited:
             continue
         p = visible[point.index]
         info = sources[point.index]
         fields = {f["field"]: f["text"] for f in info["features"]}
         fields["title"] = info["title"]
+        for field in ("average_rating", "rating_number"):
+            value = getattr(p, field)
+            if value is not None and info.get(field) == value:
+                fields[field] = str(value)
         if point.field not in fields:
+            continue
+        if "心形" in point.reason and not re.search(
+            r"\bcardioid\b|心形", fields[point.field], re.I
+        ):
             continue
         if mic_noise and re.search(
             r"键盘|噪声|背景声|噪音|杂音|降噪|noise|keyboard", point.reason, re.I
@@ -53,6 +70,14 @@ def bind_points(comparison, visible, sources, *, checked=None, mic_noise=False):
             ):
                 continue
         reason = clean(point.reason)
+        if point.field in ("average_rating", "rating_number"):
+            name = p.title if len(p.title) <= 56 else p.title[:55] + "…"
+            if point.field == "rating_number":
+                reason = f"可以先看「{name}」，这款有 {p.rating_number} 条评分可供参考。"
+            elif p.rating_number is not None and p.rating_number < 10:
+                reason = f"「{name}」符合评分要求，参与评分的人较少，建议再看具体使用反馈。"
+            else:
+                reason = f"按评分筛选，可以先看「{name}」。"
         if p.currency is None or p.price is None:
             reason = without_price(reason)
         reason = remove_unmeasured_claims(reason)
@@ -73,11 +98,16 @@ def bind_points(comparison, visible, sources, *, checked=None, mic_noise=False):
     return clean("\n\n".join(lines))
 
 
-SELECT = """你负责筛选商品。按用户的首要用途和具体困难选出一件首选，有实际取舍才保留备选。
+FILTER = """你负责筛选商品。按用户的首要用途和具体困难选出一件首选，有实际取舍才保留备选。
 先看品类、设备兼容性、明确的必须项和排除项。用户找整机时排除配件，近似重复款只保留一款。
 优先选择有具体证据的商品，评价量少时谨慎比较。只有高采样率不能证明能减少环境噪声。
-按用途浏览时预算暂不参与排序。资料缺少必须项证据时排除该商品。全部不合适时 selected 填 []，
+按用途浏览时预算暂不参与排序。资料缺少必须项证据时排除该商品。"""
+
+SELECT = (
+    FILTER
+    + """全部不合适时 selected 填 []，
 gap 用用户的语言简短解释缺少什么，可以问一个具体问题。选中的商品只填写原始 index。"""
+)
 
 ADVICE = """像懂行的朋友，直接用用户的语言做选择。只讨论给出的卡片，卡片已有价格和评分。
 用“我会选”或类似的自然说法开头，紧接着解释一项具体设计怎样解决用户提到的实际麻烦。
@@ -154,6 +184,16 @@ def without_price(text: str) -> str:
     return " ".join(part.strip() for part in parts if part.strip() and not mentions_price(part))
 
 
+def direct_connection(candidates):
+    """Prefer a documented USB option for a computer without an identified interface."""
+    return {
+        i: p
+        for i, p in candidates.items()
+        if verify(p, "usb").status == "supported"
+        and re.search(r"\busb[- ]?(?:c\b)?", p.title, re.I)
+    }
+
+
 async def recommend(
     model: ModelClient,
     state: SessionState,
@@ -161,6 +201,7 @@ async def recommend(
     candidates: dict[int, Product],
     *,
     detail: bool,
+    single: bool = True,
 ) -> tuple[str, list[Product]]:
     query = state.goal.query + " " + text + " " + " ".join(c.value for c in state.goal.conditions)
     mic_noise = state.goal.category == "microphone" and bool(
@@ -168,13 +209,33 @@ async def recommend(
     )
     if mic_noise:
         query += " cardioid polar pattern unidirectional pickup rejection"
+    context = " ".join(
+        [state.goal.brief, text, *[m.content or "" for m in state.messages if m.role == "user"]]
+    )
+    computer_mic = (
+        state.goal.category == "microphone"
+        and re.search(r"电脑|笔记本|\b(?:pc|mac|desktop|laptop)\b", context, re.I)
+        and not re.search(r"声卡|音频接口|卡农|调音台|xlr|audio interface", context, re.I)
+    )
+    if computer_mic and not detail and state.goal.sort == "relevance":
+        direct = direct_connection(candidates)
+        if direct:
+            candidates = direct
     sources = {}
 
     async def prepare(items, full):
-        def select_evidence():
-            return {i: evidence(p, i, detail=full, query=query) for i, p in items.items()}
-
-        return await asyncio.to_thread(select_evidence)
+        start = time.perf_counter()
+        rows = await asyncio.gather(
+            *(asyncio.to_thread(evidence, p, i, detail=full, query=query) for i, p in items.items())
+        )
+        if single and not detail:
+            for row in rows:
+                row["features"] = row["features"][:3]
+                if "review_opinions" in row:
+                    for opinion in row["review_opinions"].values():
+                        opinion.pop("samples", None)
+        emit("phase", stage="evidence", duration=round((time.perf_counter() - start) * 1000))
+        return dict(zip(items, rows, strict=True))
 
     def messages(prompt: str):
         data = {
@@ -183,7 +244,7 @@ async def recommend(
                 m.content[:300] for m in state.messages if m.role == "user" and m.content
             ],
             "question": text,
-            "confirmed_preferences": state.preferences,
+            "confirmed_preferences": state.applicable_preferences,
             "products": list(sources.values()),
         }
         return [
@@ -192,7 +253,7 @@ async def recommend(
         ]
 
     visible = candidates
-    if not detail:
+    if not detail and not single:
         sources = await prepare(candidates, False)
         selection = await model.structured(messages(SELECT), Shortlist)
         indices = list(dict.fromkeys(selection.selected))
@@ -206,14 +267,23 @@ async def recommend(
 
     sources = await prepare(visible, True)
     prompt = DETAIL if detail else ADVICE
+    if computer_mic:
+        prompt += "\n用户用电脑，优先推荐有电脑直连证据的款式。只有 XLR 接口时说清需要音频接口。"
     if mic_noise:
         prompt += (
             "\n用户关心背景声。首选有原文 cardioid 或 unidirectional 依据的商品，引用该片段。"
             "解释正面朝人、背面朝键盘、靠近说话如何提高人声占比。"
             "胶囊数量、采样率和接口只能说明结构或连接方式。省略拾音方向和使用方式相同的备选。"
         )
-    review = messages(prompt + "\n" + REVIEW)
-    if len(visible) > 1 and not detail:
+    if single and not detail:
+        prompt = (
+            FILTER
+            + "\n"
+            + prompt
+            + "\n按推荐顺序输出 points，保留原始 index。仅推荐准确匹配品类和条件的商品。无匹配时 points 为空，填写 gap。"
+        )
+    review = messages(prompt if single else prompt + "\n" + REVIEW)
+    if len(visible) > 1 and not detail and not single:
         turn = await model.generate(messages(prompt), [])
         review[-1].content += "\n待核对的导购回复\n" + clean(turn.content or "")
     review[0].content += (
@@ -223,9 +293,17 @@ async def recommend(
     )
     if not detail:
         review[0].content += "第一条以明确的首选建议开头，备选只说什么情况下值得改选。"
-    comparison = await model.structured(review, Comparison)
+    start = time.perf_counter()
+    comparison = await model.structured(review, Selection if single and not detail else Comparison)
+    emit("phase", stage="comparison", duration=round((time.perf_counter() - start) * 1000))
+    if not comparison.points:
+        return without_price(clean(comparison.gap)) or "这几款都不太合适。你最看重哪项功能？", []
+    if detail or state.goal.sort != "relevance":
+        comparison.points.sort(key=lambda p: p.index)
     checked = {}
     reply = bind_points(comparison, visible, sources, checked=checked, mic_noise=mic_noise)
+    for i, p in visible.items():
+        emit("selection", product_id=p.product_id, selected=i in checked)
     products = list(checked.values())
     if not reply:
         return "这些商品的资料还不足以核实选购理由。你最想确认哪项配置？", []

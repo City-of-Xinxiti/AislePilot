@@ -100,6 +100,7 @@ def category_only(quote):
 
 def merge(goal, plan, text, turn):
     conditions = {c.value.casefold(): c for c in goal.conditions}
+    previous = set(conditions)
     had_conditions = bool(conditions)
     for edit in plan.changes:
         if edit.quote not in text or category_only(edit.quote):
@@ -141,7 +142,10 @@ def merge(goal, plan, text, turn):
                 )
                 edit = edit.model_copy(update={"kind": kind})
         if edit.kind in ("require", "exclude", "remove") and key in ATTRS:
-            if not re.search(re.escape(key) + "|" + ATTRS[key], edit.quote, re.I):
+            if not re.search(re.escape(key) + "|" + ATTRS[key], edit.quote, re.I) and not (
+                edit.kind == "remove"
+                and {"fragrance free": "香味", "alcohol free": "酒精"}.get(key, "__") in edit.quote
+            ):
                 continue
         if edit.kind == "remove":
             conditions.pop(key, None)
@@ -192,7 +196,11 @@ def merge(goal, plan, text, turn):
                 r"\s+for\s+" + re.escape(condition.value) + r"\b.*$", "", goal.query, flags=re.I
             )
     for a in ATTRS:
-        if "不要求" + ATTRS[a] in text or "取消" + ATTRS[a] in text:
+        if (
+            a in previous - conditions.keys()
+            or "不要求" + ATTRS[a] in text
+            or "取消" + ATTRS[a] in text
+        ):
             goal.query = re.sub(r"\b" + a + r"\b", "", goal.query, flags=re.I)
         goal.query = re.sub(
             r"\b(?:must(?: have| be)?|exclude|without) " + a + r"\b", "", goal.query, flags=re.I
@@ -227,6 +235,10 @@ def query_for(goal, query=None):
     base = catalog_terms(query or goal.query) or goal.category or goal.query
     for c in goal.conditions:
         attr = c.value.lower()
+        if c.kind == "require" and attr in ATTRS and attr not in RANK:
+            if not re.search(r"\b" + re.escape(attr) + r"\b", base, re.I):
+                base += " " + attr
+            continue
         if c.kind not in ("require", "exclude") or attr not in RANK:
             continue
         base = re.sub(r"\b" + attr + r"\b", "", base, flags=re.I)

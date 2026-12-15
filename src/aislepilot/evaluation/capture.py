@@ -81,6 +81,11 @@ async def capture(out: Path, rows=None, repeat=1, rank=None):
                 "max_tool_calls",
                 "tool_timeout_seconds",
                 "native_recovery",
+                "single_pass",
+                "fast_path",
+                "clarification",
+                "router_model",
+                "keep_alive",
             }
         ),
         "retrieval": {
