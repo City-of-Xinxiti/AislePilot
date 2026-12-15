@@ -1,11 +1,12 @@
 """Bounded decisions over observed catalog results."""
 
 import json
+import re
 from typing import Literal
 
 from pydantic import Field
 
-from aislepilot.agent.constraints import category
+from aislepilot.agent.constraints import category, query_for
 from aislepilot.events import emit
 from aislepilot.schemas.catalog import ContractModel
 from aislepilot.schemas.chat import ConversationMessage
@@ -79,6 +80,7 @@ async def collect(model, tools, plan):
         return tools.observations
     query = goal.query
     page = 1
+    simplified = False
     while tools.remaining:
         emit("status", text="正在搜索商品")
         items = await tools.search_products(
@@ -97,11 +99,31 @@ async def collect(model, tools, plan):
         ):
             return []
         if tools.has_more and (
-            plan.different_products or goal.min_price is not None or tools.status == "empty"
+            plan.different_products
+            or goal.min_price is not None
+            or tools.status in ("empty", "duplicate", "category", "conflict")
         ):
             page += 1
             emit("decision", action="next_page", page=page)
             continue
+        if not simplified and tools.status in ("empty", "category", "duplicate", "conflict"):
+            simplified = True
+            stripped = query
+            for c in goal.conditions:
+                if c.kind in ("prefer", "use", "environment") and c.value.isascii():
+                    stripped = re.sub(
+                        r"\b(?:for )?" + re.escape(c.value) + r"\b", " ", stripped, flags=re.I
+                    )
+            stripped = " ".join(stripped.split())
+            if (
+                stripped
+                and category(stripped) == goal.category
+                and query_for(goal, stripped) != query_for(goal, query)
+            ):
+                query = stripped
+                page = 1
+                emit("decision", action="rewrite_query", query=query)
+                continue
         context = {
             "goal": goal.model_dump(),
             "query": query,

@@ -90,7 +90,12 @@ async def capture(out: Path, rows=None, repeat=1, rank=None):
         ),
         "retrieval": {
             k: os.getenv(k)
-            for k in ("PILOT_EMBEDDING_DIR", "PILOT_CROSS_ENCODER_DIR", "PILOT_REVIEWS_DB")
+            for k in (
+                "PILOT_RERANK",
+                "PILOT_EMBEDDING_DIR",
+                "PILOT_CROSS_ENCODER_DIR",
+                "PILOT_REVIEWS_DB",
+            )
         },
         "snapshot": getattr(rank, "fingerprint", None),
         "model": cfg.model_name,

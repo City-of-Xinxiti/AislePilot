@@ -25,7 +25,10 @@ def samples(file, split):
         if row["split"] != split:
             raise ValueError("Unexpected dataset split")
         for step in row["trajectory"]:
-            yield action_prompt(step["observation"]), step["chosen"], step["rejected"]
+            messages = (
+                step["messages"] if "messages" in step else action_prompt(step["observation"])
+            )
+            yield messages, step["chosen"], step["rejected"]
 
 
 def train(args):

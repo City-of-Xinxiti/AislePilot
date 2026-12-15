@@ -8,7 +8,7 @@ import time
 import httpx
 from pydantic import Field
 
-from aislepilot.agent.claims import grounded, supported_alternative, weight_comparison
+from aislepilot.agent.claims import claim_sources, supported_alternative, weight_comparison
 from aislepilot.agent.decision import MONEY
 from aislepilot.events import emit
 from aislepilot.memory.store import SessionState
@@ -82,23 +82,28 @@ def bind_points(comparison, visible, sources, *, checked=None, mic_noise=False):
         if p.currency is None or p.price is None:
             reason = without_price(reason)
         reason = remove_unmeasured_claims(reason)
-        if point.field not in ("average_rating", "rating_number") and not grounded(
-            reason, fields[point.field]
-        ):
+        supported = (
+            {point.field: [reason]}
+            if point.field in ("average_rating", "rating_number")
+            else claim_sources(reason, fields, point.field)
+        )
+        if not supported:
             emit("filtered", product_id=p.product_id, reason="claim")
             continue
         if not reason or reason in lines:
             continue
         if checked is not None:
             checked[point.index] = p
-        emit(
-            "citation",
-            product_id=p.product_id,
-            source=p.source.model_dump(mode="json"),
-            field=point.field,
-            excerpt=fields[point.field],
-            reason=reason,
-        )
+        for field, claims in supported.items():
+            emit(
+                "citation",
+                product_id=p.product_id,
+                source=p.source.model_dump(mode="json"),
+                field=field,
+                excerpt=fields[field],
+                reason=reason,
+                claims=claims,
+            )
         cited.add(point.index)
         lines.append(reason)
     return clean("\n\n".join(lines))
@@ -334,26 +339,38 @@ async def recommend(
                     reply = line
                     break
         products = list(checked.values())
-    if not reply and comparison.points and not detail:
-        for point in comparison.points:
-            if point.index in visible and point.index not in checked:
-                p = visible[point.index]
-                checked[point.index] = p
+    if not reply and detail and comparison.points:
+        review[
+            0
+        ].content += (
+            "\n请只用每件商品里明确列出的一个属性回答，引用对应字段，未知的规格直接说明未标明。"
+        )
+        retry = await model.structured(review, Comparison)
+        reply = bind_points(retry, visible, sources, checked=checked, mic_noise=mic_noise)
+        products = list(checked.values())
+    if detail or not reply:
+        indices = list(visible) if detail else [point.index for point in comparison.points]
+        names = []
+        for index in indices:
+            if index in visible and index not in checked:
+                p = visible[index]
+                checked[index] = p
+                names.append(f"「{p.title[:55]}」")
                 emit(
                     "citation",
                     product_id=p.product_id,
                     source=p.source.model_dump(mode="json"),
                     field="title",
                     excerpt=p.title,
-                    reason=p.title[:65],
+                    reason=p.title[:55],
                 )
-        products = list(checked.values())
-        if products:
-            reply = (
-                "可以先看"
-                + "、".join(f"「{p.title[:65]}」" for p in products)
-                + "。具体配置可在商品详情里核对。"
-            )
+        products = list(visible.values()) if detail else list(checked.values())
+        if names:
+            titles = "、".join(names)
+            if detail:
+                reply = (reply + f"\n\n{titles} 的资料不足以核对这项信息。").strip()
+            else:
+                reply = f"可以先看{titles}。具体配置可在商品详情里核对。"
     for i, p in visible.items():
         emit("selection", product_id=p.product_id, selected=i in checked)
     if not reply:

@@ -7,6 +7,7 @@ import httpx
 
 from aislepilot.agent.constraints import query_for
 from aislepilot.agent.headphones import title_key
+from aislepilot.agent.ranking import reorder
 from aislepilot.catalog_quality import eligible
 from aislepilot.config import Settings
 from aislepilot.events import emit
@@ -150,27 +151,41 @@ class CatalogTools:
         products = []
         seen = {p.product_id for p in self.state.products} if different_products else set()
         models = set()
+        skipped = set()
         if different_products:
             for batch in self.state.batches:
                 for ref in batch:
                     seen.add(ref.product_id)
                     models.add(title_key(ref.title))
         for item in response.items:
-            if item.product_id in seen or not matches(item, request, goal):
+            if item.product_id in seen:
+                skipped.add("duplicate")
+                continue
+            if not matches(item, request, goal):
                 continue
             seen.add(item.product_id)
-            if violations(item, goal):
-                self.rejected.append(item)
-                continue
             model = title_key(item.title)
-            if model in models or not await asyncio.to_thread(eligible, item, goal.category):
-                emit("filtered", product_id=item.product_id, reason="identity")
+            if model in models:
+                skipped.add("duplicate")
+                emit("filtered", product_id=item.product_id, reason="duplicate")
+                continue
+            problems = violations(item, goal)
+            if problems:
+                if all(v.status == "unknown" for v in problems):
+                    self.rejected.append(item)
+                else:
+                    skipped.add("conflict")
+                continue
+            if not await asyncio.to_thread(eligible, item, goal.category):
+                reason = "category"
+                skipped.add(reason)
+                emit("filtered", product_id=item.product_id, reason=reason)
                 continue
             models.add(model)
             products.append(item)
         if products:
             if goal.sort == "relevance":
-                products.sort(key=self.preference_score, reverse=True)
+                products = await asyncio.to_thread(reorder, products, goal, self.preference_score)
             products = products[:8]
             self.observations.extend(products)
             self.status = "found"
@@ -179,6 +194,14 @@ class CatalogTools:
         if self.rejected:
             self.status = "evidence"
             return []
+        if skipped:
+            self.status = (
+                "category"
+                if "category" in skipped
+                else "conflict"
+                if "conflict" in skipped
+                else "duplicate"
+            )
         # A second lookup diagnoses missing currency. Its records stay out of the shortlist.
         if request.currency and self.remaining:
             probe = search_request(goal, by_use=True).model_copy(update={"query": request.query})
@@ -217,6 +240,12 @@ class CatalogTools:
                     return None
                 raise
             item = response.item
+            if (
+                item.product_id != product.product_id
+                or item.source.dataset != product.source.dataset
+                or item.source.record_id != product.source.record_id
+            ):
+                return None
             if not await asyncio.to_thread(eligible, item, goal.category):
                 return None
             if violations(item, goal) or (

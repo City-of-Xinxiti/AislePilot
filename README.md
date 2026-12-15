@@ -2,6 +2,8 @@
 
 AislePilot 使用本地 Qwen 理解购物需求，按需调用 AisleRank 搜索和详情接口，返回购物建议和商品卡片。
 
+[第三阶段记录](docs/phase3.md)介绍多轮条件、商品核验、图片索引、重排和本地模型实验。
+
 ## 本地启动
 
 先按[本地 Qwen 说明](docs/qwen-local.md)准备 Ollama 和模型，启动 AisleRank。在 AisleAI 根目录运行以下命令。

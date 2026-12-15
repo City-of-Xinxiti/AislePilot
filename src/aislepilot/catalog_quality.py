@@ -82,7 +82,42 @@ def lookup(p):
     return None, None
 
 
+def visual_decision(p, category):
+    path = ROOT / "visual.sqlite3"
+    if not p.images or not path.exists():
+        return None
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute(
+            """SELECT d.decision FROM decisions d JOIN audit a USING(url,title,version)
+            WHERE url=? AND title=? AND category=?""",
+            (str(p.images[0].large), p.title, category),
+        ).fetchone()
+        return row[0] if row else None
+
+
+ACCESSORIES = {
+    "microphone": r"(?:mic|microphone) (?:boom |desk )?(?:stands?|arms?|covers?|adapters?|holders?|clips?|cables?|mounts?)|(?:pop filters?|cables?|stands?) for",
+    "guitar": r"guitar (?:picks?|strings?|capos?|stands?|cases?|straps?|bags?|tuners?|cables?)|(?:bags?|cases?|strings?) for (?:an? )?(?:acoustic |electric )?guitars?",
+    "coffee maker": r"(?:coffee (?:maker|machine)|espresso machine) (?:travel |carry(?:ing)? |protective )?(?:bags?|cases?|covers?|filters?|cleaners?|parts?)|(?:bags?|cases?|covers?|filters?|cartridges?) for",
+    "ice maker": r"ice maker (?:cleaners?|filters?|covers?|pumps?|parts?|kits?)|(?:cleaners?|covers?|filters?) for",
+    "makeup brush": r"brush(?:es)? (?:tree |drying )?(?:holders?|organizers?|stands?|towers?|clean(?:ing|er)s?|washers?|racks?|mats?|bags?|cases?)|(?:mats?|holders?|organizers?|cleaners?) for (?:make ?up )?brush(?:es)?",
+    "shampoo": r"shampoo (?:brush(?:es)?|massagers?|dispensers?|caps?|holders?)|scalp massager|(?:dispenser|holder) for shampoo",
+    "conditioner": r"conditioner (?:dispensers?|holders?)",
+}
+
+
+def accessory_title(title, category):
+    if category not in ACCESSORIES:
+        return False
+    main = re.split(r"\s+(?:with|includes?|including|plus|&)\s+", title, maxsplit=1, flags=re.I)[0]
+    return bool(re.search(r"\b(?:" + ACCESSORIES[category] + r")\b", main, re.I))
+
+
 def eligible(p, category):
+    if accessory_title(p.title, category):
+        return False
+    if visual_decision(p, category) == "exclude":
+        return False
     if category == "headphones":
         from aislepilot.agent.headphones import catalog_match
 
@@ -97,14 +132,8 @@ def eligible(p, category):
     ):
         return False
     if category == "microphone" and re.search(
-        r"\b(?:headphones?|earbuds?|microphone (?:stand|arm|cover|adapter|holder|clip)|pop filter for|cable for)\b",
-        p.title.split(" with ")[0],
-        re.I,
-    ):
-        return False
-    if category == "guitar" and re.search(
-        r"\bguitar (?:picks?|strings?|capo|stands?|case|strap|bag|tuner)\b",
-        p.title.split(" with ")[0],
+        r"\b(?:headphones?|earbuds?)\b",
+        re.split(r"\s+with\s+", p.title, maxsplit=1, flags=re.I)[0],
         re.I,
     ):
         return False

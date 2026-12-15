@@ -3,6 +3,7 @@
 import re
 
 from aislepilot.agent.headphones import WEAR, headband_change, normalize_fit, search_terms
+from aislepilot.agent.semantics import ALIASES, canonical, reconcile
 from aislepilot.memory.store import Constraint
 
 ATTRS = {
@@ -31,6 +32,11 @@ CATEGORIES = {
     "guitar picks": "吉他拨片",
     "guitar accessory": "吉他配件",
     "coffee filter": "咖啡滤纸",
+    "coffee maker carrying case": "咖啡机(?:收纳包|便携包|保护套)",
+    "ice maker cleaner": "制冰机清洁剂",
+    "makeup brush cleaner": "化妆刷(?:清洗垫|清洁垫|清洁剂|清洗器)",
+    "makeup brush holder": "化妆刷(?:收纳架|晾晒架|架|收纳盒)",
+    "shampoo brush": "洗发刷|洗头刷|头皮按摩刷",
     "coffee maker": "咖啡机",
     "microphone": "麦克风|话筒",
     "guitar": "吉他",
@@ -120,9 +126,8 @@ def merge(goal, plan, text, turn):
     for edit in plan.changes:
         if edit.quote not in text or category_only(edit.quote):
             continue
-        key = edit.value.casefold()
-        if key in ATTR_KEYS:
-            key = ATTR_KEYS[key]
+        key = canonical(edit.value, ATTR_KEYS)
+        if key != edit.value:
             edit = edit.model_copy(update={"value": key})
         if (
             re.search(
@@ -152,8 +157,21 @@ def merge(goal, plan, text, turn):
                     re.I,
                 ):
                     edit = edit.model_copy(update={"kind": "environment"})
-        if edit.kind in ("require", "exclude", "remove") and key in ATTRS:
-            if not re.search(re.escape(key) + "|" + ATTRS[key], edit.quote, re.I) and not (
+        resolving = key in goal.conflicts and re.fullmatch(
+            r"(?:必须有|必须|一定要|要排除|排除|不要)[。！ ]*", text
+        )
+        if resolving:
+            goal.conflicts.remove(key)
+        if not resolving and edit.kind in ("require", "exclude", "remove") and key in ATTRS:
+            aliases = [key, ATTRS[key], *(a for a, target in ALIASES.items() if target == key)]
+            if not any(
+                re.search(
+                    r"(?<![a-z])" + re.escape(a) + r"(?![a-z])" if a.isascii() else re.escape(a),
+                    edit.quote,
+                    re.I,
+                )
+                for a in aliases
+            ) and not (
                 edit.kind == "remove"
                 and {"fragrance free": "香味", "alcohol free": "酒精"}.get(key, "__") in edit.quote
             ):
@@ -162,33 +180,7 @@ def merge(goal, plan, text, turn):
             conditions.pop(key, None)
         else:
             conditions[key] = edit.model_copy(update={"turn": turn})
-    for key, cn in ATTRS.items():
-        for match in re.finditer(
-            r"(不是不喜欢|不排除|不要求|取消|不用考虑|不要|不喜欢|不想买|不考虑|讨厌|排除|必须|一定要|最好|优先|\bmust not|\bexclude|\bwithout|\bmust|\bprefer)"
-            r"\s*(?:支持|有|是|be |have |support )?(" + cn + r"|\b" + key + r"\b)",
-            text,
-            re.I,
-        ):
-            prefix = match[1].lower()
-            if prefix in ("不是不喜欢", "不排除", "不要求", "取消", "不用考虑"):
-                conditions.pop(key, None)
-                continue
-            kind = "require"
-            if prefix in (
-                "不考虑",
-                "讨厌",
-                "不要",
-                "不喜欢",
-                "不想买",
-                "排除",
-                "must not",
-                "exclude",
-                "without",
-            ):
-                kind = "exclude"
-            elif prefix in ("最好", "优先", "prefer"):
-                kind = "prefer"
-            conditions[key] = Constraint(kind=kind, value=key, quote=match[0], turn=turn)
+    reconcile(conditions, goal, ATTRS, text, turn)
     detected = category(text)
     if (detected or goal.category or category(plan.query)) == "headphones":
         normalize_fit(conditions, text, turn)
@@ -329,6 +321,8 @@ def query_for(goal, query=None):
     ):
         base += " headphones"
     for c in goal.conditions:
+        if c.kind == "use" and c.value.isascii() and c.value.lower() != goal.category:
+            base = re.sub(r"\b(?:for )?" + re.escape(c.value) + r"\b", " ", base, flags=re.I)
         if c.kind == "exclude" and c.value.lower() not in RANK:
             base = re.sub(r"\b" + re.escape(c.value) + r"\b", " ", base, flags=re.I)
     base = base.strip() or goal.category

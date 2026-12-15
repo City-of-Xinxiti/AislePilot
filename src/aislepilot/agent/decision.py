@@ -105,7 +105,7 @@ def ground_numbers(plan: Decision, text: str) -> None:
         not span
         and len(explicit) == 1
         and not re.search(
-            r"取消|撤销|不看|(?:到|至|[-~])\s*\d+(?:元|块|美元)?\s*(?:到|至)|[-~至]\s*\d|\d\s*到\s*\d",
+            r"(?:取消|撤销|不看)(?:价格|预算)|(?:到|至|[-~])\s*\d+(?:元|块|美元)?\s*(?:到|至)|[-~至]\s*\d|\d\s*到\s*\d",
             remaining,
         )
     ):
@@ -259,17 +259,24 @@ def update_goal(state: SessionState, plan: Decision, text: str) -> ShoppingGoal:
         goal.budget_mode = "strict"
     merge(goal, plan, text, state.turn)
     goal.inferences = [h[:100] for h in plan.hypotheses] if plan.action == "clarify" else []
-    if goal.conditions != old.conditions or (
-        goal.min_price,
-        goal.max_price,
-        goal.currency,
-        goal.min_rating,
-    ) != (old.min_price, old.max_price, old.currency, old.min_rating):
+    if (
+        goal.conditions != old.conditions
+        or goal.conflicts != old.conflicts
+        or (
+            goal.min_price,
+            goal.max_price,
+            goal.currency,
+            goal.min_rating,
+        )
+        != (old.min_price, old.max_price, old.currency, old.min_rating)
+    ):
         state.edits.append(
             dict(
                 turn=state.turn,
                 text=text[:400],
                 conditions=[c.model_dump() for c in goal.conditions],
+                conflicts=goal.conflicts,
+                replaced=[c.model_dump() for c in old.conditions if c not in goal.conditions],
                 low=goal.min_price,
                 high=goal.max_price,
                 currency=goal.currency,

@@ -23,8 +23,19 @@ UNITS = {
     "min": "分钟|minutes?|mins?",
 }
 SPECS = [
+    (r"无香|不含香精", r"fragrance[- ]free|unscented|without fragrance|no fragrance|无香"),
+    (r"无酒精|不含酒精", r"alcohol[- ]free|without alcohol|no alcohol|无酒精"),
+    (r"便携|方便携带", r"\bportable\b|easy to carry|便携"),
+    (r"心形指向", r"\bcardioid\b|心形指向"),
+    (r"硫酸盐", r"sulfa?tes?|硫酸盐"),
+    (r"防腐剂", r"preservative|防腐剂"),
+    (r"保湿|滋润|水润", r"moisturi|hydrat|保湿|滋润"),
+    (r"干性(?:肌肤|皮肤)", r"dry skin|干性肌肤"),
+    (r"可调节", r"adjustable|可调节"),
+    (r"可折叠", r"fold(?:able|ing)|可折叠"),
+    (r"敏感肌", r"sensitive skin|敏感肌"),
     (r"主动降噪|\bANC\b", r"active noise cancel|\banc\b|主动降噪"),
-    (r"确保.*清晰|完全消除|彻底隔绝", r"(?!)"),
+    (r"确保|完全消除|彻底隔绝|不会刺激|有害成分|有保障", r"(?!)"),
     (r"麦克风|麦克", r"microphone|\bmic\b|麦克风"),
     (r"可拆卸", r"detach|remov|可拆卸"),
     (r"可更换", r"interchange|replac|extra|sizes|可更换"),
@@ -73,11 +84,13 @@ def grounded(reason, source):
         for assertion, terms in SPECS:
             for match in re.finditer(assertion, clause, re.I):
                 pattern = terms or re.escape(match[0])
-                neg = r"(?:no |not |without |does not support |不支持|没有|不具备)"
+                neg = r"(?:\bno |\bnot |\bwithout |\bdoes not support |\bnon[- ]|不支持|没有|不具备|不含)"
                 negative = bool(re.search(neg + r"$", clause[: match.start()], re.I))
-                if not re.search(pattern, source, re.I) or negative != bool(
-                    re.search(neg + "(?:" + pattern + ")", source, re.I)
-                ):
+                signs = {
+                    bool(re.search(neg + "$", source[: m.start()], re.I))
+                    for m in re.finditer(pattern, source, re.I)
+                }
+                if signs != {negative}:
                     return False
     return True
 
@@ -91,11 +104,18 @@ def weight_comparison(products):
             if re.search("package|shipping|charging case|包装|充电盒", part.text, re.I):
                 continue
             for m in re.finditer(
-                r"(?:weigh(?:s|t)?|重量|重约?)\s*(?:of|only|is|:|约)?\s*(\d+(?:\.\d+)?)\s*(?:grams?\b|g\b|克)",
+                r"(?:weigh(?:s|t)?|重量|重约?)\s*(?:of|only|is|:|约)?\s*(\d+(?:\.\d+)?)\s*(kg\b|kilograms?\b|公斤|千克|grams?\b|g\b|克|oz\b|ounces?\b|盎司)",
                 part.text,
                 re.I,
             ):
-                weights.add(float(m[1]))
+                scale = (
+                    1000
+                    if m[2].lower().startswith(("k", "公斤", "千克"))
+                    else 28.349523125
+                    if m[2].lower().startswith(("o", "盎司"))
+                    else 1
+                )
+                weights.add(round(float(m[1]) * scale, 3))
                 evidence = part
         measured = len(weights) == 1
         emit(
@@ -154,3 +174,20 @@ def supported_alternative(product, goal):
                 label = " ".join(name.split()[:4]) or product.title[:22]
                 return part, label + " " + reason
     return None
+
+
+def claim_sources(reason, fields, primary):
+    """Bind each clause to a snippet of the same item, prioritizing the original citation."""
+    if primary not in fields or not grounded(reason, "\n".join(fields.values())):
+        return None
+    selected = {}
+    for claim in re.split(r"[，。！？；\n]+", reason):
+        if not claim.strip():
+            continue
+        match = next(
+            (k for k in dict.fromkeys([primary, *fields]) if grounded(claim, fields[k])), None
+        )
+        if match is None:
+            return None
+        selected.setdefault(match, []).append(claim)
+    return selected

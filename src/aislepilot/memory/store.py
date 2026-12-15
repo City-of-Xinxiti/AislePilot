@@ -28,6 +28,7 @@ class Constraint(ContractModel):
 class ShoppingGoal(ContractModel):
     category: str = ""
     intent: str = ""
+    conflicts: list[str] = Field(default_factory=list)
     conditions: list[Constraint] = Field(default_factory=list)
     inferences: list[str] = Field(default_factory=list)
     missing_information: str = ""

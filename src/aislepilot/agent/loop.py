@@ -8,7 +8,7 @@ import time
 
 import httpx
 
-from aislepilot.agent.constraints import category
+from aislepilot.agent.constraints import ATTRS, category
 from aislepilot.agent.decision import GUIDE, POLICY, Decision, one_question, update_goal
 from aislepilot.agent.headphones import headband_change, normalize_fit
 from aislepilot.agent.history import remember, resolve
@@ -59,6 +59,18 @@ def planning_context(state: SessionState, user: ConversationMessage) -> list[Con
 def empty_reply(tools: CatalogTools) -> str:
     goal = tools.state.goal
     if tools.status == "currency_missing":
+        if "按用途" in tools.state.pending_question:
+            filters = []
+            if goal.max_price is not None:
+                amount = f"{goal.max_price:g}"
+                if goal.min_price is not None:
+                    amount = f"{goal.min_price:g} 到 {amount}"
+                filters.append(f"预算 {amount} {goal.currency}")
+            if goal.min_rating is not None:
+                filters.append(f"评分至少 {goal.min_rating:g} 分")
+            summary = "、".join(filters)
+            kept = f"已保留{summary}。" if summary else ""
+            return f"{kept}这批商品也没标币种。要先按用途看，等确认币种后再核对预算吗？"
         return "有些匹配的商品有价格，但没标币种，无法确认是否在预算内。保留你的预算，先按用途挑几款看看吗？"
     if tools.status == "invalid":
         return "这组筛选条件暂时无法组合查询。可以告诉我商品名和型号吗？"
@@ -109,8 +121,24 @@ class AgentLoop:
         plan = None
         if historical is not None:
             plan = Decision(action="get_product", query=state.goal.query, brief=state.goal.brief)
+        elif state.goal.conflicts and re.fullmatch(
+            r"(?:必须有|必须|一定要|要排除|排除|不要)[。！ ]*", request.message
+        ):
+            from aislepilot.memory.store import Constraint
+
+            key = state.goal.conflicts[0]
+            plan = Decision(
+                action="search_products", query=state.goal.query, brief=state.goal.brief
+            )
+            plan.changes = [
+                Constraint(
+                    kind="exclude" if re.search("排除|不要", request.message) else "require",
+                    value=key,
+                    quote=request.message,
+                )
+            ]
         elif state.goal.query and re.fullmatch(
-            r"(?:再|请|帮我)?换(?:一批|几款|一组|其他的)[吧。！ ]*", request.message
+            r"(?:(?:再|请|帮我)?换(?:一批|几款|一组|其他的)|看看别的)[吧。！ ]*", request.message
         ):
             plan = Decision(
                 action="search_products",
@@ -182,6 +210,7 @@ class AgentLoop:
             plan.action = "search_products"
         state._checkpoint = plan.model_dump(mode="json")
         if historical is not None:
+            state.goal.intent = "get_product"
             state.turn += 1
             goal = state.goal
         else:
@@ -190,7 +219,11 @@ class AgentLoop:
         tools = CatalogTools(self.rank, state, self.settings)
         products = []
         action = plan.action
-        if all(
+        if goal.conflicts:
+            key = goal.conflicts[0]
+            label = ATTRS.get(key, key)
+            reply = f"你提到了两种相反的要求。{label}是必须有，还是要排除？"
+        elif all(
             any(c.kind == "require" and c.value == attr for c in goal.conditions)
             for attr in ("over-ear", "in-ear")
         ):
