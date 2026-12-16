@@ -4,23 +4,9 @@ import math
 import re
 
 from aislepilot.agent.constraints import ATTRS, CATEGORIES, category
-from aislepilot.agent.decision import Decision
+from aislepilot.agent.decision import CURRENCIES, CURRENCY, Decision
 from aislepilot.verification import verify
 
-CURRENCIES = {
-    "美元": "USD",
-    "美金": "USD",
-    "人民币": "CNY",
-    "元": "CNY",
-    "块": "CNY",
-    "港币": "HKD",
-    "港元": "HKD",
-    "欧元": "EUR",
-    "英镑": "GBP",
-    "日元": "JPY",
-}
-CURRENCIES.update({v: v for v in list(CURRENCIES.values())})
-CURRENCY = "|".join(sorted(CURRENCIES, key=len, reverse=True))
 PRODUCT = "|".join(CATEGORIES.values())
 PURCHASE = re.compile(
     r"想买|想换|想挑|想入手|怎么[挑选]|咋挑|新手|第一次|刚开始|初学|想整|想给|添台|想放|想喷|选购|怎么选|想选"

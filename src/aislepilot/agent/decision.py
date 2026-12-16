@@ -36,6 +36,23 @@ class Decision(ContractModel):
     indices: list[int] = Field(default_factory=list, max_length=6)
 
 
+CURRENCIES = {
+    "美元": "USD",
+    "美金": "USD",
+    "人民币": "CNY",
+    "元": "CNY",
+    "块": "CNY",
+    "港币": "HKD",
+    "港元": "HKD",
+    "欧元": "EUR",
+    "英镑": "GBP",
+    "日元": "JPY",
+    "RMB": "CNY",
+}
+CURRENCIES.update({v: v for v in list(CURRENCIES.values())})
+CURRENCY = "|".join(sorted(CURRENCIES, key=len, reverse=True))
+
+
 MONEY = re.compile(
     r"[$€£¥￥]|美元|美金|欧元|英镑|人民币|日元|港币|港元|(?:\d|[一二三四五六七八九十百千万两])\s*(?:元|块)|"
     r"(?<![a-z])(?:USD|CNY|EUR|GBP|RMB|HKD|JPY|dollars?|euros?|pounds?|yuan)(?![a-z])",
@@ -67,12 +84,12 @@ def ground_numbers(plan: Decision, text: str) -> None:
     number = r"\d+(?:\.\d+)?"
     text = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", text)
     text = re.sub(
-        r"(\d+(?:\.\d+)?)\s*([千万])(?=美元|日元|欧元|港元|元|块|美金|人民币|以内|左右|$)",
+        rf"(\d+(?:\.\d+)?)\s*([千万])(?={CURRENCY}|以内|左右|到|至|$)",
         lambda m: format(float(m[1]) * (10000 if m[2] == "万" else 1000), ".12g"),
         text,
     )
     text = re.sub(
-        r"[零〇一二三四五六七八九十百千万两]+(?=美元|元|块|美金|欧元|人民币|以内|左右)",
+        rf"[零〇一二三四五六七八九十百千万两]+(?={CURRENCY}|以内|左右|到|至)",
         lambda m: str(chinese_amount(m[0])),
         text,
     )
@@ -88,7 +105,7 @@ def ground_numbers(plan: Decision, text: str) -> None:
         plan.min_rating = None
     remaining = rating.sub("", text)
     span = re.search(
-        rf"(?<![\d.])({number})\s*(?:元|美元|欧元|块)?\s*(?:到|至|[-~～])\s*({number})\s*(?=日元|美元|欧元|人民币|元|块|美金|港元|USD|CNY|EUR)",
+        rf"(?<![\d.])({number})\s*(?:{CURRENCY})?\s*(?:到|至|[-~～])\s*({number})\s*(?={CURRENCY})",
         remaining,
         re.I,
     )
@@ -110,20 +127,8 @@ def ground_numbers(plan: Decision, text: str) -> None:
         )
     ):
         plan.max_price = float(explicit[0][1])
-    currency = {
-        "美元": "USD",
-        "美金": "USD",
-        "欧元": "EUR",
-        "日元": "JPY",
-        "英镑": "GBP",
-        "人民币": "CNY",
-        "港元": "HKD",
-        "港币": "HKD",
-        "块": "CNY",
-        "元": "CNY",
-    }
     currencies = {
-        currency[m[0]]
+        CURRENCIES[m[0]]
         for m in re.finditer(r"美元|美金|欧元|日元|英镑|人民币|港元|港币|(?<=\d)[块元]", remaining)
     }
     if len(currencies) == 1:
@@ -134,9 +139,9 @@ def ground_numbers(plan: Decision, text: str) -> None:
         remaining,
         flags=re.I,
     )
-    code = re.search(r"\d\s*(USD|EUR|CNY|RMB|GBP|HKD|JPY)\b", text, re.I)
+    code = re.search(r"\d\s*(USD|EUR|CNY|RMB|GBP|HKD|JPY)(?![a-z])", text, re.I)
     if code:
-        plan.currency = "CNY" if code[1].upper() == "RMB" else code[1].upper()
+        plan.currency = CURRENCIES[code[1].upper()]
     if plan.max_price is not None and plan.max_price not in [
         float(v) for v in re.findall(rf"(?<![a-zA-Z0-9.]){number}(?![\da-zA-Z.])", remaining)
     ]:

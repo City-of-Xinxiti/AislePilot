@@ -47,6 +47,30 @@ def test_exclusion_overrides_bad_model(quote):
     assert violations(product(2, "Wireless earbuds"), g)
 
 
+@pytest.mark.parametrize(
+    "unit,code",
+    [
+        ("英镑", "GBP"),
+        ("港币", "HKD"),
+        ("GBP", "GBP"),
+        ("hkd", "HKD"),
+        ("日元", "JPY"),
+        ("美元", "USD"),
+        ("欧元", "EUR"),
+        ("人民币", "CNY"),
+        ("RMB", "CNY"),
+    ],
+)
+def test_budget_range_fast_path(unit, code):
+    state = SessionState(session_id="range")
+    text = f"找耳机，预算100到200{unit}"
+    goal = update_goal(state, direct(text, state), text)
+    assert (goal.min_price, goal.max_price, goal.currency) == (100, 200, code)
+    request = search_request(goal)
+    assert not matches(product(1, "Headphones", price=99, currency=code), request, goal)
+    assert matches(product(2, "Headphones", price=100, currency=code), request, goal)
+
+
 def test_prices():
     s = SessionState(session_id="budget")
     text = "帮我找个麦克风，预算1.5万元"

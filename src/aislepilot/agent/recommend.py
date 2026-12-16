@@ -79,7 +79,7 @@ def bind_points(comparison, visible, sources, *, checked=None, mic_noise=False):
                 reason = f"「{name}」符合评分要求，参与评分的人较少，建议再看具体使用反馈。"
             else:
                 reason = f"按评分筛选，可以先看「{name}」。"
-        if p.currency is None or p.price is None:
+        if p.currency is None or p.price is None or p.currency_assumed:
             reason = without_price(reason)
         reason = remove_unmeasured_claims(reason)
         supported = (
@@ -375,6 +375,10 @@ async def recommend(
         emit("selection", product_id=p.product_id, selected=i in checked)
     if not reply:
         return "这些商品的资料还不足以核实选购理由。你最想确认哪项配置？", []
+    if any(p.currency_assumed for p in products) and (
+        state.goal.max_price is not None or state.goal.sort == "price_asc"
+    ):
+        reply += "\n\n未标币种的历史价格按 USD 估算。"
     if not detail and state.goal.budget_mode == "by_use":
         reply += "\n\n这些候选按用途筛选，价格是否符合预算还需确认。"
     return reply, products

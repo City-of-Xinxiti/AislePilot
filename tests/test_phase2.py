@@ -56,6 +56,25 @@ def test_owner_scoped_preferences(tmp_path, monkeypatch):
         assert c.delete(url + "/" + item["id"], headers=a).json()["items"] == []
 
 
+def test_preference_retry_after_clear(tmp_path):
+    owner = visitor()
+    first = {**owner, "Idempotency-Key": "remember"}
+    message = {"message": "记住偏好：轻便"}
+    with client(tmp_path) as c:
+        sid = c.post("/v1/chat", headers=first, json=message).json()["session_id"]
+        c.post(
+            "/v1/chat",
+            headers={**owner, "Idempotency-Key": "clear"},
+            json={"message": "清空购物偏好", "session_id": sid},
+        )
+    with client(tmp_path) as c:
+        assert c.post("/v1/chat", headers=first, json=message).json()["session_id"] == sid
+        assert c.get("/v1/preferences", headers=owner).json()["items"] == []
+        assert (
+            c.post("/v1/chat", headers=first, json={"message": "记住偏好：安静"}).status_code == 409
+        )
+
+
 def test_replay_and_delete(tmp_path):
     a, b = visitor(), visitor()
     a["Idempotency-Key"] = "request"

@@ -60,9 +60,7 @@ class ChatService:
                         answer = "购物偏好已清空。"
                     elif message == "查看购物偏好":
                         answer = "、".join(state.preferences) or "还没有保存购物偏好。"
-                if answer:
-                    return ChatResponse(session_id=state.session_id, reply=answer)
-                resume = bool(visitor and key and self.store.path)
+                resume = bool(not answer and visitor and key and self.store.path)
                 if resume:
                     signature = hashlib.sha256(
                         json.dumps([key, digest, state.turn, state.preferences]).encode()
@@ -71,7 +69,11 @@ class ChatService:
                         self.store.restore, visitor, state.session_id, signature
                     )
                 try:
-                    response = await self.agent.run(request, state)
+                    response = (
+                        ChatResponse(session_id=state.session_id, reply=answer)
+                        if answer
+                        else await self.agent.run(request, state)
+                    )
                 except (Exception, asyncio.CancelledError):
                     if resume and state._checkpoint:
                         await asyncio.to_thread(

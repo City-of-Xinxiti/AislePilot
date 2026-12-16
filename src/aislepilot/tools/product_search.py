@@ -23,6 +23,8 @@ def evidence(item: Product, index: int, *, detail: bool = False, query: str = ""
     fields = item.model_dump(include={"average_rating", "rating_number"})
     if item.price is not None and item.currency:
         fields.update(price=item.price, currency=item.currency)
+        if item.currency_assumed:
+            fields["currency_assumed"] = True
     fields.update(index=index, title=item.title[:200])
     limit = 260 if detail else 150
     fields["features"] = [{"field": s.field, "text": s.text[:limit]} for s in retrieve(item, query)]
