@@ -13,6 +13,7 @@ from aislepilot.agent.decision import MONEY
 from aislepilot.events import emit
 from aislepilot.memory.store import SessionState
 from aislepilot.models.base import ModelClient
+from aislepilot.safety import evidence as filter_evidence
 from aislepilot.schemas.catalog import ContractModel, NonEmptyText, Product
 from aislepilot.schemas.chat import ConversationMessage
 from aislepilot.tools.product_search import evidence
@@ -258,7 +259,7 @@ async def recommend(
             ],
             "question": text,
             "confirmed_preferences": state.applicable_preferences,
-            "products": list(sources.values()),
+            "products": filter_evidence(list(sources.values())),
         }
         return [
             ConversationMessage(role="system", content=prompt + "\n" + FACTS),

@@ -17,6 +17,7 @@ class ChatResponse(ContractModel):
     reply: NonEmptyText
     products: list[Product] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    request_id: NonEmptyText | None = None
     trace_id: str | None = None
 
 

@@ -78,6 +78,8 @@ async def collect(model, tools, plan):
             p for p in response.items if matches(p, request, goal) and not violations(p, goal)
         ]
         return tools.observations
+    if getattr(tools, "planner", "single") != "single":
+        return await explore(tools, plan, 2 if tools.planner == "beam" else 1)
     query = goal.query
     page = 1
     simplified = False
@@ -160,4 +162,84 @@ async def collect(model, tools, plan):
             page = 1
         else:
             break
+    return []
+
+
+async def explore(tools, plan, width):
+    """Expand page, detail and soft-rewrite paths against one shared tool budget."""
+    goal = tools.state.goal
+    frontier = [(0.0, goal.query, 1, (), None)]
+    original_budget = goal.budget_mode
+    best = None
+    visited = set()
+    while frontier and tools.remaining:
+        _, query, page, refs, strategy = frontier.pop(0)
+        tools.page_strategy = strategy
+        signature = (
+            query,
+            page,
+            tuple((p.product_id, p.source.dataset, p.source.record_id) for p in refs),
+        )
+        if signature in visited:
+            continue
+        visited.add(signature)
+        emit("node", role="Verifier" if refs else "Retriever", page=page, remaining=tools.remaining)
+        if refs:
+            products = list(
+                (
+                    await tools.get_products(
+                        list(range(1, len(refs) + 1)), source_products=list(refs)
+                    )
+                ).values()
+            )
+        else:
+            products = await tools.search_products(
+                query=query, page=page, different_products=plan.different_products
+            )
+        if tools.status == "currency_missing":
+            if best:
+                goal.budget_mode = original_budget
+                break
+            return []
+        quality = sum(
+            1 + tools.preference_score(p) + 0.1 * bool(p.features) + 0.05 * (p.average_rating or 0)
+            for p in products[:3]
+        )
+        value = quality - 0.03 * len(tools.calls)
+        emit(
+            "observation",
+            status=tools.status,
+            count=len(products),
+            score=value,
+            remaining=tools.remaining,
+        )
+        if products and (best is None or value > best[0]):
+            best = value, products
+            if width == 1:
+                break
+        if refs:
+            continue
+        if tools.rejected:
+            frontier.append(
+                (value + 2, query, page, tuple(tools.rejected[:3]), tools.page_strategy)
+            )
+        if tools.has_more:
+            frontier.append((value + 1 / page, query, page + 1, (), tools.page_strategy))
+        stripped = query
+        for c in goal.conditions:
+            if c.kind in ("prefer", "use", "environment") and c.value.isascii():
+                stripped = re.sub(
+                    r"\b(?:for )?" + re.escape(c.value) + r"\b", " ", stripped, flags=re.I
+                )
+        stripped = " ".join(stripped.split())
+        if (
+            stripped
+            and category(stripped) == goal.category
+            and query_for(goal, stripped) != query_for(goal, query)
+        ):
+            frontier.append((value + 0.8, stripped, 1, (), None))
+        frontier = sorted(frontier, key=lambda path: -path[0])[:width]
+    if best:
+        tools.status = "found"
+        return best[1]
     return []

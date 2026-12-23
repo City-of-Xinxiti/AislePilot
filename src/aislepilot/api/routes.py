@@ -14,11 +14,12 @@ from fastapi.responses import StreamingResponse
 from pydantic import Field, ValidationError
 
 from aislepilot.events import sink, streaming
+from aislepilot.integrations.identity import authenticate, principal
 from aislepilot.schemas.catalog import ContractModel, NonEmptyText
 from aislepilot.schemas.chat import ChatRequest, ChatResponse
 from aislepilot.services.chat import ChatService
 
-router = APIRouter(tags=["chat"])
+router = APIRouter(tags=["chat"], dependencies=[Depends(authenticate)])
 
 
 def get_chat_service(request: Request) -> ChatService:
@@ -71,6 +72,7 @@ async def stream_events(service, payload, visitor, trace, key=None):
                     {
                         "reply": response.reply,
                         "session_id": response.session_id,
+                        "request_id": response.request_id,
                         "trace_id": trace,
                         "warnings": response.warnings,
                     },
@@ -79,6 +81,9 @@ async def stream_events(service, payload, visitor, trace, key=None):
         except HTTPException as exc:
             queue.put_nowait(event("error", {"message": exc.detail, "trace_id": trace}))
         except (TimeoutError, httpx.TimeoutException):
+            from aislepilot.events import emit as metric
+
+            metric("timeout")
             queue.put_nowait(event("error", {"message": "请求超时，请重试。", "trace_id": trace}))
         except (httpx.HTTPError, ValidationError, sqlite3.Error):
             queue.put_nowait(
@@ -126,11 +131,12 @@ def stream_response(payload, request, service, visitor):
 async def stream(
     payload: ChatRequest, request: Request, service: Service, x_visitor: Visitor = None
 ):
-    return stream_response(payload, request, service, x_visitor)
+    return stream_response(payload, request, service, principal.get() or x_visitor)
 
 
 @router.post("/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest, request: Request, service: Service, x_visitor: Visitor = None):
+    x_visitor = principal.get() or x_visitor
     if "text/event-stream" in request.headers.get("accept", ""):
         return stream_response(payload, request, service, x_visitor)
     response = await service.reply(
@@ -146,7 +152,10 @@ class PreferenceEdit(ContractModel):
     ttl_days: int | None = Field(default=None, ge=1, le=3650)
 
 
-def owner(service: Service, x_visitor: Annotated[UUID, Header(alias="X-Aisle-Visitor")]):
+def owner(service: Service, x_visitor: Visitor = None):
+    x_visitor = principal.get() or x_visitor
+    if not x_visitor:
+        raise HTTPException(422, "请重新访问。")
     if not service.store.path:
         raise HTTPException(503, "暂时无法保存，请稍后重试。")
     return str(x_visitor)

@@ -17,6 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+platform = ["psycopg[binary]>=3.2,<4","prometheus-client>=0.20","opentelemetry-sdk>=1.28","opentelemetry-exporter-otlp-proto-http>=1.28"]
 dev = ["pytest>=8,<10", "ruff>=0.9,<1"]
 retrieval = ["onnxruntime>=1.18", "numpy>=1.26", "tokenizers>=0.20"]
 visual = ["onnxruntime>=1.18", "numpy>=1.26", "tokenizers>=0.20", "pillow>=10"]

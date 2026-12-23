@@ -29,7 +29,7 @@ class ComparisonRequest(ContractModel):
     question: str = Field(default="", max_length=256)
 
 
-def registry(rank):
+def registry(rank, allowed=None):
     async def search(request):
         return (await rank.search_products(request)).model_dump(mode="json")
 
@@ -63,11 +63,12 @@ def registry(rank):
             )
         }
 
-    return ToolRegistry(
+    tools = [
         Tool("search_products", "按品类、预算和评分搜索商品", SearchRequest, search),
         Tool("get_product", "读取指定来源记录的商品详情", Reference, detail),
         Tool("compare_products", "核对商品属性、资料和评论观点", ComparisonRequest, compare),
-    )
+    ]
+    return ToolRegistry(*(t for t in tools if allowed is None or t.spec.name in allowed))
 
 
 async def dispatch(message, tools):
@@ -122,7 +123,7 @@ async def dispatch(message, tools):
                     {"type": "text", "text": json.dumps(outcome.content, ensure_ascii=False)}
                 ],
             }
-        except (TimeoutError, httpx.HTTPError, ValidationError):
+        except (PermissionError, TimeoutError, httpx.HTTPError, ValidationError):
             result = {
                 "isError": True,
                 "content": [{"type": "text", "text": "商品查询失败，请重试。"}],
@@ -134,10 +135,23 @@ async def dispatch(message, tools):
 
 async def main():
     cfg = Settings()
-    tools = registry(RankClient(str(cfg.rank_base_url), cfg.tool_timeout_seconds))
+    from uuid import uuid4
+
+    from aislepilot.integrations.identity import correlation, principal
+    from aislepilot.tools.access import Catalog, Policy
+
+    principal.set("mcp-" + uuid4().hex)
+    rank = RankClient(str(cfg.rank_base_url), cfg.tool_timeout_seconds, cfg.service_secret)
     for line in sys.stdin.buffer:
         try:
+            correlation.set(uuid4().hex)
             value = json.loads(line)
+            tools = registry(
+                Catalog(
+                    rank, Policy(cfg.max_tool_calls, cfg.tool_timeout_seconds, cfg.allowed_tools)
+                ),
+                cfg.allowed_tools,
+            )
             response = await dispatch(value if isinstance(value, dict) else {}, tools)
         except (UnicodeError, json.JSONDecodeError):
             response = {

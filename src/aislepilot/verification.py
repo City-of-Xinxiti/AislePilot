@@ -129,4 +129,7 @@ def verify_cards(cards, observations, goal, request):
 
     for p in cards:
         if p not in observations or violations(p, goal) or not matches(p, request, goal):
+            from aislepilot.events import emit
+
+            emit("verification_error")
             raise httpx.DecodingError("Unverified product")

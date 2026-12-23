@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import json
-import sqlite3
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager, closing
@@ -13,6 +12,7 @@ from uuid import uuid4
 
 from pydantic import Field, PrivateAttr
 
+from aislepilot.memory.backend import connect, guard, shared
 from aislepilot.schemas.catalog import ContractModel, Currency, NonEmptyText, Price, Product
 from aislepilot.schemas.chat import ConversationMessage
 
@@ -68,9 +68,11 @@ class ProductRef(ContractModel):
 
 
 class SessionState(ContractModel):
+    last_activity: int | None = None
     session_id: NonEmptyText
     turn: int = 0
     visitor: str | None = None
+    _catalog: str | None = PrivateAttr(default=None)
     _resume: dict | None = PrivateAttr(default=None)
     _checkpoint: dict | None = PrivateAttr(default=None)
     preferences: list[str] = Field(default_factory=list)
@@ -98,8 +100,9 @@ class SessionStore:
         self.sessions = OrderedDict()
         self.locks = [asyncio.Lock() for _ in range(64)]
         if path:
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
-            with closing(sqlite3.connect(path)) as db:
+            if not shared(path):
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+            with closing(connect(path)) as db, db:
                 db.executescript("""
                 CREATE TABLE IF NOT EXISTS chats(
                     owner TEXT, sid TEXT, state TEXT, PRIMARY KEY(owner,sid));
@@ -110,7 +113,7 @@ class SessionStore:
                 """)
 
     def read(self, visitor, key):
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(connect(self.path)) as db:
             item = db.execute(
                 "SELECT state FROM chats WHERE owner=? AND sid=?", (visitor, key)
             ).fetchone()
@@ -143,14 +146,15 @@ class SessionStore:
         return state
 
     def save(self, state, changed, *, prefs_only=False):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect(self.path)) as db, db:
             if not prefs_only:
+                state.last_activity = int(time.time())
                 db.execute(
                     "DELETE FROM checkpoints WHERE owner=? AND sid=?",
                     (state.visitor, state.session_id),
                 )
                 db.execute(
-                    "INSERT OR REPLACE INTO chats VALUES (?,?,?)",
+                    "INSERT INTO chats(owner,sid,state) VALUES (?,?,?) ON CONFLICT(owner,sid) DO UPDATE SET state=excluded.state",
                     (
                         state.visitor,
                         state.session_id,
@@ -164,16 +168,16 @@ class SessionStore:
                     (records.get(t) or Preference(text=t)).model_dump() for t in state.preferences
                 ]
                 db.execute(
-                    "INSERT OR REPLACE INTO preference_metadata VALUES (?,?)",
+                    "INSERT INTO preference_metadata VALUES (?,?) ON CONFLICT(owner) DO UPDATE SET records=excluded.records",
                     (state.visitor, json.dumps(data)),
                 )
                 db.execute(
-                    "INSERT OR REPLACE INTO preferences VALUES (?,?)",
+                    "INSERT INTO preferences VALUES (?,?) ON CONFLICT(owner) DO UPDATE SET items=excluded.items",
                     (state.visitor, json.dumps(state.preferences)),
                 )
 
     def restore(self, visitor, sid, signature):
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(connect(self.path)) as db:
             item = db.execute(
                 "SELECT plan FROM checkpoints WHERE owner=? AND sid=? AND signature=? AND saved>?",
                 (visitor, sid, signature, int(time.time()) - 600),
@@ -182,26 +186,26 @@ class SessionStore:
 
     def checkpoint(self, visitor, sid, signature, plan):
         now = int(time.time())
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect(self.path)) as db, db:
             db.execute("DELETE FROM checkpoints WHERE saved<=?", (now - 600,))
             db.execute(
-                "INSERT OR REPLACE INTO checkpoints VALUES(?,?,?,?,?)",
+                "INSERT INTO checkpoints VALUES(?,?,?,?,?) ON CONFLICT(owner,sid) DO UPDATE SET signature=excluded.signature,saved=excluded.saved,plan=excluded.plan",
                 (visitor, sid, signature, now, json.dumps(plan)),
             )
 
     def _forget(self, visitor, sid):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(connect(self.path)) as db, db:
             db.execute("DELETE FROM checkpoints WHERE owner=? AND sid=?", (visitor, sid))
             db.execute("DELETE FROM chats WHERE owner=? AND sid=?", (visitor, sid))
 
     async def forget(self, visitor, sid):
-        async with self.locks[hash(visitor) % len(self.locks)]:
+        async with self.locks[hash(visitor) % len(self.locks)], guard(self.path, visitor):
             if self.path:
                 await asyncio.to_thread(self._forget, visitor, sid)
             self.sessions.pop((visitor, sid), None)
 
     async def preferences_for(self, visitor, edit=None, remove=None):
-        async with self.locks[hash(visitor) % len(self.locks)]:
+        async with self.locks[hash(visitor) % len(self.locks)], guard(self.path, visitor):
             state = await asyncio.to_thread(self.read, visitor, None)
             rows = [r for r in state.records if r.text in state.preferences]
             dirty = len(rows) != len(state.records)
@@ -228,7 +232,7 @@ class SessionStore:
     async def conversation(self, session_id: str | None, visitor: str | None = None):
         key = session_id or uuid4().hex
         owner = (visitor, key)
-        async with self.locks[hash(visitor or key) % len(self.locks)]:
+        async with self.locks[hash(visitor or key) % len(self.locks)], guard(self.path, visitor):
             if self.path and visitor:
                 state = await asyncio.to_thread(self.read, visitor, key)
             else:

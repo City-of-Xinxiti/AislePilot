@@ -34,9 +34,9 @@ def item(title="USB microphone", **kwargs):
 
 def test_task_distribution():
     rows = tasks()
-    assert len({r["id"] for r in rows}) == 100
-    assert Counter(r["split"] for r in rows) == {"dev": 70, "holdout": 30}
-    assert sorted(Counter(r["group"] for r in rows).values()) == [10] * 4 + [15] * 4
+    assert len({r["id"] for r in rows}) == 500
+    assert Counter(r["split"] for r in rows) == {"dev": 350, "holdout": 150}
+    assert sorted(Counter(r["group"] for r in rows).values()) == [10] * 4 + [15] * 4 + [50] * 8
 
 
 def test_corrections():

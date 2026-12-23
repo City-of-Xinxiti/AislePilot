@@ -19,6 +19,18 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["http://127.0.0.1:5173", "http://localhost:5173"]
     docs_enabled: bool = True
 
+    allowed_tools: set[str] = {
+        "search_products",
+        "get_product",
+        "recommendations",
+        "compare_products",
+    }
+    planner: Literal["single", "rules", "beam"] = "single"
+    gateway_secret: str | None = Field(default=None, min_length=32, repr=False)
+    service_secret: str | None = Field(default=None, min_length=32, repr=False)
+    commerce_metrics: bool = False
+    metrics_enabled: bool = False
+    otlp_endpoint: str | None = None
     fast_path: bool = True
     single_pass: bool = True
     clarification: Literal["rules", "model", "gain", "hybrid"] = "hybrid"

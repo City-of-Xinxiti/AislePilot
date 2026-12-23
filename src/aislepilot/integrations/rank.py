@@ -4,6 +4,7 @@ from urllib.parse import quote
 
 import httpx
 
+from aislepilot.integrations.identity import ServiceAuth
 from aislepilot.schemas.catalog import (
     ProductResponse,
     RecommendationResponse,
@@ -12,19 +13,39 @@ from aislepilot.schemas.catalog import (
 )
 
 
+async def propagate(request):
+    from aislepilot.events import observer
+
+    if observer.get():
+        from opentelemetry.propagate import inject
+
+        inject(request.headers)
+
+
 class RankClient:
-    def __init__(self, base_url: str, timeout_seconds: float = 10) -> None:
+    def __init__(self, base_url: str, timeout_seconds: float = 10, secret=None) -> None:
+        self.auth = ServiceAuth(secret) if secret else None
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
 
     async def _get(self, path: str, params: dict) -> bytes:
-        async with httpx.AsyncClient(timeout=self.timeout_seconds, trust_env=False) as client:
+        async with httpx.AsyncClient(
+            event_hooks={"request": [propagate]},
+            auth=self.auth,
+            timeout=self.timeout_seconds,
+            trust_env=False,
+        ) as client:
             response = await client.get(f"{self.base_url}/v1/products/{path}", params=params)
             response.raise_for_status()
             return response.content
 
     async def recommendations(self, user_id: str) -> RecommendationResponse:
-        async with httpx.AsyncClient(timeout=self.timeout_seconds, trust_env=False) as client:
+        async with httpx.AsyncClient(
+            event_hooks={"request": [propagate]},
+            auth=self.auth,
+            timeout=self.timeout_seconds,
+            trust_env=False,
+        ) as client:
             response = await client.get(
                 self.base_url + "/v1/recommendations", params={"user_id": user_id, "top_k": 8}
             )
@@ -50,3 +71,18 @@ class RankClient:
         ):
             raise httpx.DecodingError("Product identity mismatch")
         return result
+
+    async def register(self, response, catalog):
+        cards = [[p.product_id, p.source.dataset, p.source.record_id] for p in response.products]
+        async with httpx.AsyncClient(
+            event_hooks={"request": [propagate]},
+            auth=self.auth,
+            timeout=self.timeout_seconds,
+            trust_env=False,
+        ) as client:
+            result = await client.post(
+                self.base_url + "/v1/pilot/lists",
+                json=dict(session_id=response.session_id, cards=cards, catalog=catalog),
+            )
+            result.raise_for_status()
+            return result.json()["request_id"]

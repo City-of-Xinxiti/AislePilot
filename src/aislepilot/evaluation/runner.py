@@ -149,6 +149,7 @@ def report(folder):
     outcomes = {}
     usage_turns = 0
     phases = {}
+    repeats = 0
     local = 0
     for row in rows:
         previous = []
@@ -158,6 +159,8 @@ def report(folder):
             latency.append(result["ms"])
             usage_turns += any(step["name"] == "usage" for step in result.get("steps", []))
             for step in result.get("steps", []):
+                if step["name"] == "repeated_question":
+                    repeats += 1
                 if step["name"] == "phase":
                     phases.setdefault(step["stage"], []).append(step["duration"])
                     local += int(step.get("local", False))
@@ -232,7 +235,9 @@ def report(folder):
         turns=len(latency),
         token_usage_turns=usage_turns,
         model_calls_per_turn=round(totals["model_calls"] / len(latency), 3) if latency else None,
+        exact_repeated_question_rate=repeats / len(latency) if latency else None,
         local_decisions=local,
+        local_rate=local / len(phases["understand"]) if phases.get("understand") else None,
         phases={
             k: {
                 "n": len(v),
@@ -267,6 +272,25 @@ def report(folder):
     (folder / "pending.jsonl").write_text(
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in manual), encoding="utf8"
     )
+    flows = ["# 对话决策记录", ""]
+    for row in rows:
+        flows.extend([f"## {row['id']} · {row['run']}", "", "```mermaid", "flowchart LR"])
+        for idx, turn in enumerate(row["results"], 1):
+            action = next(
+                (s["action"] for s in turn.get("steps", []) if s["name"] == "plan"), "unknown"
+            )
+            before = turn.get("before", {})
+            changed = ", ".join(
+                sorted(k for k, v in turn.get("goal", {}).items() if before.get(k) != v)
+            )
+            calls = " → ".join(e["name"] for e in turn["events"]) or "local"
+            flows.append(
+                f'T{idx}["第 {idx} 轮"] --> A{idx}["{action}"] --> C{idx}["{calls}"] --> G{idx}["{changed or "沿用条件"}"]'
+            )
+            if idx > 1:
+                flows.append(f"G{idx - 1} --> T{idx}")
+        flows.extend(["```", ""])
+    (folder / "flows.md").write_text("\n".join(flows), encoding="utf8")
     lines = [
         "# Pilot 评估",
         "",
@@ -303,7 +327,14 @@ if __name__ == "__main__":
     parser.add_argument("--ids", nargs="+")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--snapshot", type=Path)
+    parser.add_argument("--safety", action="store_true")
     args = parser.parse_args()
+    if args.safety:
+        from aislepilot.evaluation.safety import evaluate
+
+        result = asyncio.run(evaluate(args.folder))
+        print(result)
+        raise SystemExit(int(bool(result["failures"])))
     if not args.report:
         rank = None
         if args.snapshot:

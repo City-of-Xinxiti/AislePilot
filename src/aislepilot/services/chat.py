@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import time
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import HTTPException
@@ -12,7 +13,9 @@ from aislepilot.config import Settings
 from aislepilot.integrations.rank import RankClient
 from aislepilot.memory.store import SessionStore
 from aislepilot.models.provider import OllamaModelClient
+from aislepilot.safety import public
 from aislepilot.schemas.chat import ChatRequest, ChatResponse
+from aislepilot.services.measure import measured
 
 
 class ChatService:
@@ -23,10 +26,13 @@ class ChatService:
         )
         self.agent = AgentLoop(
             OllamaModelClient(settings),
-            RankClient(str(settings.rank_base_url), settings.tool_timeout_seconds),
+            RankClient(
+                str(settings.rank_base_url), settings.tool_timeout_seconds, settings.service_secret
+            ),
             settings,
         )
 
+    @measured
     async def reply(
         self, request: ChatRequest, visitor: str | None = None, key: str | None = None
     ) -> ChatResponse:
@@ -84,8 +90,12 @@ class ChatService:
                             state._checkpoint,
                         )
                     raise
+                response.reply = public(response.reply)
+                if self.settings.service_secret and visitor and response.products:
+                    response.request_id = await self.agent.rank.register(response, state._catalog)
                 if key and visitor:
                     state.receipts[key] = {
+                        "saved": int(time.time()),
                         "digest": digest,
                         "response": response.model_dump(mode="json"),
                     }

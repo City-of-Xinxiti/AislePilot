@@ -40,7 +40,12 @@ class Recorder:
 
         async def trace(*args, **kwargs):
             start = time.perf_counter()
-            event = {"name": name, "args": plain(args), "kwargs": kwargs}
+            event = {
+                "call_id": len(self.events) + 1,
+                "name": name,
+                "args": plain(args),
+                "kwargs": kwargs,
+            }
             self.events.append(event)
             try:
                 result = await method(*args, **kwargs)
@@ -57,12 +62,12 @@ class Recorder:
         return trace
 
 
-async def capture(out: Path, rows=None, repeat=1, rank=None):
+async def capture(out: Path, rows=None, repeat=1, rank=None, *, model=None, settings=None):
     import asyncio
 
-    cfg = Settings()
-    model = OllamaModelClient(cfg)
-    rank = rank or RankClient(str(cfg.rank_base_url), cfg.tool_timeout_seconds)
+    cfg = settings or Settings()
+    model = model or OllamaModelClient(cfg)
+    rank = rank or RankClient(str(cfg.rank_base_url), cfg.tool_timeout_seconds, cfg.service_secret)
     out.mkdir(exist_ok=True, parents=True)
     rows = tasks() if rows is None else rows
     root = Path(__file__).parents[3]
@@ -84,6 +89,7 @@ async def capture(out: Path, rows=None, repeat=1, rank=None):
                 "single_pass",
                 "fast_path",
                 "clarification",
+                "planner",
                 "router_model",
                 "keep_alive",
             }
@@ -131,6 +137,7 @@ async def capture(out: Path, rows=None, repeat=1, rank=None):
                 try:
                     async with asyncio.timeout(cfg.model_timeout_seconds):
                         async with store.conversation("eval") as state:
+                            result["before"] = plain(state.goal)
                             reply = await agent.run(ChatRequest(message=turn["text"]), state)
                             result.update(reply=plain(reply), goal=plain(state.goal))
                 except Exception as exc:
@@ -144,8 +151,10 @@ async def capture(out: Path, rows=None, repeat=1, rank=None):
                 file.write(json.dumps(record, ensure_ascii=False) + "\n")
             from aislepilot.evaluation.runner import report
 
-            report(out)
-            print(task["id"], [r.get("error", r["ms"]) for r in record["results"]], flush=True)
+            done.add((task["id"], run))
+            if len(done) % 100 == 0 or len(done) == len(rows) * repeat:
+                report(out)
+                print(len(done), "tasks", flush=True)
 
 
 def load(path):

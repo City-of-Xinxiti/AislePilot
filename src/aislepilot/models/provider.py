@@ -9,6 +9,7 @@ from pydantic import BaseModel, ValidationError
 
 from aislepilot.config import Settings
 from aislepilot.events import emit
+from aislepilot.safety import CONTACT, public
 from aislepilot.schemas.chat import ConversationMessage, ModelTurn, ToolCall, ToolSpec
 
 
@@ -78,7 +79,7 @@ class OllamaModelClient:
                                 text = text.split(mark, 1)[0] + mark
                         text = text.replace("*", "")
                         pieces.append(text)
-                        emit("delta", text=text)
+
                     if data.get("done"):
                         if data.get("done_reason") == "length":
                             break
@@ -87,9 +88,15 @@ class OllamaModelClient:
                             prompt=data.get("prompt_eval_count"),
                             completion=data.get("eval_count"),
                         )
-                        return "".join(pieces)
+                        break
                     if text.endswith(("?", "？")):
-                        return "".join(pieces)
+                        break
+                else:
+                    raise httpx.DecodingError("Incomplete stream")
+                if pieces:
+                    answer = public("".join(pieces))
+                    emit("delta", text=answer)
+                    return answer
         raise httpx.DecodingError("Incomplete stream")
 
     async def _chat(self, messages: Sequence[ConversationMessage], options: dict) -> ModelTurn:
@@ -129,7 +136,7 @@ class OllamaModelClient:
     def _message_payload(message: ConversationMessage) -> dict[str, object]:
         payload: dict[str, object] = {"role": message.role}
         if message.content is not None:
-            payload["content"] = message.content
+            payload["content"] = CONTACT.sub("【已隐藏】", message.content)
         if message.tool_calls:
             payload["tool_calls"] = [
                 {

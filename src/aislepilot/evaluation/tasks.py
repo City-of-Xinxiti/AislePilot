@@ -138,6 +138,95 @@ def tasks():
                 initial,
                 step("第9件怎么样？", "get_product|clarify", cards=False, no_tools=True),
             )
+    return rows + extended()
+
+
+def extended():
+    rows = []
+    styles = ["帮我找{}", "列几款{}", "搜一下{}", "给我看看{}", "找几件{}"]
+    pairs = [
+        ("吉他", "吉他弦", "guitar strings"),
+        ("麦克风", "麦克风支架", "microphone stand"),
+        ("咖啡机", "咖啡滤纸", "coffee filter"),
+        ("吉他", "吉他支架", "guitar stand"),
+        ("麦克风", "麦克风线", "microphone cable"),
+        ("吉他", "吉他拨片", "guitar pick"),
+        ("咖啡机", "咖啡壶替换件", "coffee replacement"),
+        ("吉他", "吉他包", "guitar bag"),
+        ("麦克风", "麦克风防风罩", "microphone windscreen"),
+        ("吉他", "吉他背带", "guitar strap"),
+    ]
+    for i, (cn, en) in enumerate(CATEGORIES[:10]):
+        for j, style in enumerate(styles):
+            if i >= 7:
+                style = [
+                    "能不能搜搜{}",
+                    "想比较一下{}",
+                    "给我挑几款{}",
+                    "推荐一下{}",
+                    "我想选购{}",
+                ][j]
+            n = i * 5 + j
+            initial = step(style.format(cn), category=en)
+            attr = ATTRS[i]
+            other = CATEGORIES[(i + 4) % 10]
+            budget = 50 + 5 * n
+            device, part, target = pairs[i]
+            cases = {
+                "casual": [
+                    step(
+                        SCENES[i]
+                        + [
+                            "，咋挑啊",
+                            "，有点挑花眼了",
+                            "，求个思路",
+                            "，先看看方向吧",
+                            "，你觉得呢",
+                        ][j],
+                        "clarify",
+                        question=True,
+                    )
+                ],
+                "negative": [
+                    step(
+                        style.format(cn) + f"，评分至少4分，别给我带{attr}的",
+                        rating=4,
+                        attribute=attr,
+                        exclude=True,
+                    )
+                ],
+                "revoke": [
+                    step(style.format(cn) + f"，必须有{attr}", attribute=attr, exclude=False),
+                    step(f"取消{attr}这个要求，重新找", removed=attr),
+                ],
+                "change": [
+                    initial,
+                    step(
+                        "换个话题，" + styles[(j + 1) % 5].format(other[0]),
+                        new=True,
+                        category=other[1],
+                    ),
+                ],
+                "parts": [step(style.format(part) + f"，不要{device}整机", category=target)],
+                "money": [
+                    step(style.format(cn) + f"，最多{budget}美元", price=budget, currency="USD"),
+                    step("预算取消，按评分从高到低", price=None, sort="rating_desc"),
+                ],
+                "compare": [initial, step("换一批"), step("对比这批前两款", "get_product|clarify")],
+                "recover": [
+                    step(style.format(cn) + f"，只看精确型号 ZZNONE{n}ZX", cards=False),
+                    step("型号不限了，重新找" + cn, category=en),
+                ],
+            }
+            for group, turns in cases.items():
+                rows.append(
+                    dict(
+                        id=f"{group}-{n + 1:02}",
+                        group=group,
+                        split="dev" if i < 7 else "holdout",
+                        turns=turns,
+                    )
+                )
     return rows
 
 

@@ -23,7 +23,7 @@ from aislepilot.agent.routing import (
     guided_choice,
 )
 from aislepilot.config import Settings
-from aislepilot.events import emit, streaming
+from aislepilot.events import cited, emit, streaming
 from aislepilot.integrations.rank import RankClient
 from aislepilot.memory.store import SessionState
 from aislepilot.models.base import ModelClient
@@ -105,6 +105,8 @@ class AgentLoop:
 
     async def run(self, request: ChatRequest, state: SessionState) -> ChatResponse:
         user = ConversationMessage(role="user", content=request.message)
+        cited.set(set())
+        emit("node", role="Clarifier")
         emit("status", text="正在整理选购条件")
         start = time.perf_counter()
         if state.preferences:
@@ -208,6 +210,7 @@ class AgentLoop:
             and not re.search("为什么|区别|怎么用|算了|别找", request.message)
         ):
             plan.action = "search_products"
+        plan_start = time.perf_counter()
         state._checkpoint = plan.model_dump(mode="json")
         if historical is not None:
             state.goal.intent = "get_product"
@@ -215,6 +218,7 @@ class AgentLoop:
             goal = state.goal
         else:
             goal = update_goal(state, plan, request.message)
+        emit("phase", stage="plan", duration=round((time.perf_counter() - plan_start) * 1000))
         emit("plan", action=plan.action, new_topic=plan.new_topic)
         tools = CatalogTools(self.rank, state, self.settings)
         products = []
@@ -331,7 +335,9 @@ class AgentLoop:
             candidates = await collect(self.model, tools, plan)
             emit("phase", stage="catalog", duration=round((time.perf_counter() - start) * 1000))
             if candidates:
+                emit("node", role="Comparator")
                 emit("status", text="正在比较候选商品")
+                generated_at = time.perf_counter()
                 reply, products = await recommend(
                     self.model,
                     state,
@@ -340,21 +346,34 @@ class AgentLoop:
                     detail=False,
                     single=self.settings.single_pass,
                 )
+                emit(
+                    "phase",
+                    stage="generate",
+                    duration=round((time.perf_counter() - generated_at) * 1000),
+                )
             else:
                 reply = empty_reply(tools)
             if products:
                 state.products = products
                 remember(state, products)
         if products:
+            if any(p.product_id not in cited.get() for p in products):
+                emit("missing_citation")
             request_goal = (
                 goal if goal.query else goal.model_copy(update={"query": "recommendations"})
             )
+            emit("node", role="Verifier")
+            verified_at = time.perf_counter()
             verify_cards(
                 products,
                 tools.observations,
                 goal,
                 search_request(request_goal, by_use=goal.budget_mode == "by_use"),
             )
+            emit(
+                "phase", stage="verify", duration=round((time.perf_counter() - verified_at) * 1000)
+            )
+        state._catalog = tools.catalog
         emit("final", action=action, tools=tools.calls, status=tools.status)
         if not reply.strip():
             raise httpx.DecodingError("Empty shopping reply")
@@ -365,6 +384,8 @@ class AgentLoop:
             goal.budget_mode,
             len(products),
         )
+        if state.pending_question and reply.strip().endswith(state.pending_question):
+            emit("repeated_question")
         state.pending_question = reply.splitlines()[-1] if reply.endswith(("？", "?")) else ""
         goal.missing_information = re.split(r"[。！!]", state.pending_question)[-1].strip()
         state.messages.extend([user, ConversationMessage(role="assistant", content=reply)])

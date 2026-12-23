@@ -47,6 +47,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             504: {"model": ErrorResponse, "description": "Chat timeout"},
         },
     )
+    if settings.metrics_enabled:
+        from aislepilot.telemetry import instrument
+
+        instrument(app, settings)
     return app
 
 

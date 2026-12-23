@@ -64,6 +64,9 @@ def install_http_handlers(app: FastAPI, logger: logging.Logger) -> None:
     @app.exception_handler(TimeoutError)
     @app.exception_handler(httpx.TimeoutException)
     async def timeout(request: Request, exc: Exception) -> JSONResponse:
+        from aislepilot.events import emit
+
+        emit("timeout")
         return error_response(
             request, 504, ErrorDetail(code="chat_timeout", message="请求超时，请重试。")
         )

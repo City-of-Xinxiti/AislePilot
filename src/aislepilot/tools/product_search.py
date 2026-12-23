@@ -71,10 +71,16 @@ def search_request(goal: ShoppingGoal, *, by_use: bool = False) -> SearchRequest
 
 class CatalogTools:
     def __init__(self, rank: RankClient, state: SessionState, settings: Settings) -> None:
-        self.rank = rank
+        self.planner = settings.planner
+        from aislepilot.tools.access import Catalog, Policy
+
+        self.policy = Policy(
+            settings.max_tool_calls, settings.tool_timeout_seconds, settings.allowed_tools
+        )
+        self.rank = Catalog(rank, self.policy)
         self.native_recovery = settings.native_recovery
         self.state = state
-        self.remaining = settings.max_tool_calls
+
         self.timeout = settings.tool_timeout_seconds
         self.calls: list[str] = []
         self.suggestions: list[str] = []
@@ -104,10 +110,14 @@ class CatalogTools:
         self.catalog = response.catalog_id
         return response
 
+    @property
+    def remaining(self):
+        return self.policy.remaining
+
     def _start(self, name: str) -> None:
         if self.remaining <= 0:
             raise httpx.DecodingError("Tool limit reached")
-        self.remaining -= 1
+
         self.calls.append(name)
 
     async def _search(self, request: SearchRequest) -> SearchResponse:
