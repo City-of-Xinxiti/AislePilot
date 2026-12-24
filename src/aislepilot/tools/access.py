@@ -16,7 +16,11 @@ log = logging.getLogger("aislepilot")
 
 
 class Policy:
-    def __init__(self, limit, timeout, allowed=None):
+    def __init__(self, limit, timeout, allowed=None, settings=None):
+        from aislepilot.memory.backend import shared
+
+        self.dsn = settings.database_path if settings and shared(settings.database_path) else None
+        self.per_minute = settings.tool_quota_per_minute if settings else 30
         self.remaining = limit
         self.timeout = timeout
         self.allowed = READS if allowed is None else READS.intersection(allowed)
@@ -24,6 +28,7 @@ class Policy:
     async def call(self, name, fields, action):
         started = time.perf_counter()
         attempts = 0
+        actor = hashlib.sha256((principal.get() or "local").encode()).hexdigest()[:24]
         status = "denied"
         try:
             if name not in self.allowed or self.remaining <= 0:
@@ -32,6 +37,12 @@ class Policy:
             status = "error"
             async with asyncio.timeout(self.timeout):
                 for attempt in range(2):
+                    if self.dsn:
+                        from aislepilot.tools.quota import spend
+
+                        if not await spend(self.dsn, actor, self.per_minute):
+                            status = "quota"
+                            raise httpx.DecodingError("Tool quota reached")
                     attempts += 1
                     try:
                         result = await action()
@@ -47,7 +58,7 @@ class Policy:
                 version=1,
                 call_id=uuid4().hex,
                 request=correlation.get(),
-                actor=hashlib.sha256((principal.get() or "local").encode()).hexdigest()[:12],
+                actor=actor,
                 fields=sorted(fields),
                 attempts=attempts,
                 remaining=self.remaining,
@@ -56,6 +67,10 @@ class Policy:
             )
             log.info("tool=%s", record)
             emit("audit", **record)
+            if self.dsn:
+                from aislepilot.tools.quota import audit
+
+                await audit(self.dsn, record)
 
 
 class Catalog:

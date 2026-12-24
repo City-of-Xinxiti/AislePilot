@@ -60,6 +60,7 @@ class OllamaModelClient:
             "messages": [self._message_payload(m) for m in messages],
         }
         pieces = []
+        emit("model_call", model=payload["model"])
         async with httpx.AsyncClient(timeout=self.timeout_seconds, trust_env=False) as client:
             async with client.stream("POST", f"{self.base_url}/api/chat", json=payload) as response:
                 response.raise_for_status()
@@ -109,6 +110,7 @@ class OllamaModelClient:
             "messages": [self._message_payload(message) for message in messages],
             **options,
         }
+        emit("model_call", model=payload["model"])
         async with httpx.AsyncClient(timeout=self.timeout_seconds, trust_env=False) as client:
             response = await client.post(f"{self.base_url}/api/chat", json=payload)
             response.raise_for_status()

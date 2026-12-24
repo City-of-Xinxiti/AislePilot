@@ -42,5 +42,6 @@ class Settings(BaseSettings):
     ollama_base_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:11434")
     model_name: str = Field(default="qwen3:14b", min_length=1)
     model_timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
+    tool_quota_per_minute: int = Field(default=30, ge=1)
     max_tool_calls: int = Field(default=5, ge=1, le=50)
     tool_timeout_seconds: float = Field(default=10, gt=0, allow_inf_nan=False)

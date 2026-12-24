@@ -148,7 +148,8 @@ async def main():
             value = json.loads(line)
             tools = registry(
                 Catalog(
-                    rank, Policy(cfg.max_tool_calls, cfg.tool_timeout_seconds, cfg.allowed_tools)
+                    rank,
+                    Policy(cfg.max_tool_calls, cfg.tool_timeout_seconds, cfg.allowed_tools, cfg),
                 ),
                 cfg.allowed_tools,
             )

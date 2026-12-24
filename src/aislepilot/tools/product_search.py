@@ -75,7 +75,7 @@ class CatalogTools:
         from aislepilot.tools.access import Catalog, Policy
 
         self.policy = Policy(
-            settings.max_tool_calls, settings.tool_timeout_seconds, settings.allowed_tools
+            settings.max_tool_calls, settings.tool_timeout_seconds, settings.allowed_tools, settings
         )
         self.rank = Catalog(rank, self.policy)
         self.native_recovery = settings.native_recovery
