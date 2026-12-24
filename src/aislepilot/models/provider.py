@@ -95,9 +95,7 @@ class OllamaModelClient:
                 else:
                     raise httpx.DecodingError("Incomplete stream")
                 if pieces:
-                    answer = public("".join(pieces))
-                    emit("delta", text=answer)
-                    return answer
+                    return public("".join(pieces))
         raise httpx.DecodingError("Incomplete stream")
 
     async def _chat(self, messages: Sequence[ConversationMessage], options: dict) -> ModelTurn:

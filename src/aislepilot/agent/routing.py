@@ -92,8 +92,12 @@ def direct(text, state):
             return make(currency=CURRENCIES[m[1].upper()])
         if s in ("换一批", "换几款", "看看别的", "还有别的吗"):
             return make(different_products=True)
-        if re.fullmatch(r"(?:取消|去掉|清除)预算(?:限制)?(?:[，,]给我看商品)?", s):
-            return make(clear_budget=True)
+        if m := re.fullmatch(
+            r"(?:(?:取消|去掉|清除)预算(?:限制)?|预算(?:限制)?(?:取消|不限)了?)"
+            r"(?:[，,]?(?:给我看商品|(按评分从高到低|按评分排序|评分从高到低)))?",
+            s,
+        ):
+            return make(clear_budget=True, sort="rating_desc" if m[1] else None)
         if (
             re.fullmatch(
                 r"(评分不限了?|取消评分限制|不限制评分|取消评分)?[，,]?(按评分从高到低|评分从高到低|按评分排序)?",
@@ -143,8 +147,20 @@ def direct(text, state):
                 return make(changes=edits)
     if not name:
         return None
+    request = (
+        rf"(?:帮我|请|给我)?(?:找|看|看看|搜一下|搜|推荐)(?:几款|几个|一款|一个)?(?:{PRODUCT})"
+    )
+    shopping = (
+        r"(?:我)?(?:能不能|请|帮我|给我|想|打算)?"
+        r"(?:搜搜?|搜索|推荐|买|购买|选购|挑选?|找找?|列出?|看看?)"
+        r"(?:一下)?(?:几款|几个|一款|一个|几件|一件)?"
+    )
+    if limit := re.fullmatch(
+        rf"{shopping}(?:{PRODUCT})[，,]?最多(\d+(?:\.\d+)?)({CURRENCY})(?:吧|吗)?", s, re.I
+    ):
+        return make(max_price=float(limit[1]), currency=CURRENCIES[limit[2].upper()])
     if re.fullmatch(
-        rf"(?:帮我|请|给我)?(?:找|看|看看|搜一下|搜|推荐)(?:几款|几个|一款|一个)?(?:{PRODUCT})(?:吧|吗)?",
+        rf"{request}(?:吧|吗)?",
         s,
     ) or re.fullmatch(
         rf"(?:show me|please show|list|suggest) (?:some )?{re.escape(name)}(?: options)?",

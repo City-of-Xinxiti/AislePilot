@@ -19,9 +19,9 @@ dependencies = [
 [project.optional-dependencies]
 platform = ["psycopg[binary]>=3.2,<4","prometheus-client>=0.20","opentelemetry-sdk>=1.28","opentelemetry-exporter-otlp-proto-http>=1.28"]
 dev = ["pytest>=8,<10", "ruff>=0.9,<1"]
-retrieval = ["onnxruntime>=1.18", "numpy>=1.26", "tokenizers>=0.20"]
-visual = ["onnxruntime>=1.18", "numpy>=1.26", "tokenizers>=0.20", "pillow>=10"]
-visual-gpu = ["onnxruntime-gpu>=1.23", "numpy>=1.26", "tokenizers>=0.20", "pillow>=10", "torch>=2.3"]
+retrieval = ["onnxruntime>=1.18", "numpy>=1.26", "tokenizers>=0.20,<1"]
+visual = ["onnxruntime>=1.18", "numpy>=1.26", "tokenizers>=0.20,<1", "pillow>=10"]
+visual-gpu = ["onnxruntime-gpu>=1.23", "numpy>=1.26", "tokenizers>=0.20,<1", "pillow>=10", "torch>=2.3"]
 lab = ["torch>=2.3"]
 finetune = ["torch>=2.3", "transformers>=4.51,<5", "peft>=0.15,<0.19", "accelerate>=1.1,<2", "bitsandbytes>=0.45"]
 

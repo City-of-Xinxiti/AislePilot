@@ -114,8 +114,10 @@ def ground_numbers(plan: Decision, text: str) -> None:
         plan.min_price, plan.max_price = float(span[1]), float(span[2])
     explicit = list(
         re.finditer(
-            rf"(?:预算(?:是|最多|改成|改为|调到)?|最多花|价格(?:不超过|上限|控制在))\s*({number})(?![\d.])",
+            rf"(?:预算(?:是|最多|改成|改为|调到)?|最多花|价格(?:不超过|上限|控制在)"
+            rf"|最多(?=\s*{number}\s*(?:{CURRENCY})))\s*({number})(?![\d.])",
             remaining,
+            re.I,
         )
     )
     if (

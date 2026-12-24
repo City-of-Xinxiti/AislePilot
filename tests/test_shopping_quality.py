@@ -254,3 +254,39 @@ def test_promotional_certainty_and_unsupported_comparisons():
     assert not grounded("任何环境都能清晰通话", "microphone")
     assert not grounded("重量和便携性可能不如另一款", "lightweight")
     assert grounded("采用轻量设计", "lightweight")
+
+
+@pytest.mark.parametrize(
+    "value,code", [("89.5 美元", "USD"), ("89.5元", "CNY"), ("89.5EUR", "EUR")]
+)
+def test_explicit_spending_limit_and_cancel_with_sort(value, code):
+    state = SessionState(session_id="limit")
+    goal = change(state, f"给我挑几款麦克风，最多 {value}", "microphone")
+    assert (goal.max_price, goal.currency) == (89.5, code)
+    for text in ("预算取消，按评分排序", "取消预算限制，按评分从高到低"):
+        plan = direct(text, state)
+        assert plan.action == "search_products"
+        goal = update_goal(state, plan, text)
+        assert (goal.query, goal.sort) == ("microphone", "rating_desc")
+        assert (goal.min_price, goal.max_price, goal.currency) == (None, None, None)
+
+
+def test_item_count_is_not_a_budget():
+    state = SessionState(session_id="count")
+    goal = change(state, "找咖啡机，最多 3 款，评分至少4分", "coffee maker")
+    assert goal.max_price is None
+    assert goal.min_rating == 4
+
+
+@pytest.mark.parametrize(
+    "request_text", ["请推荐几款", "列几款", "我打算购买", "挑一下", "给我搜搜"]
+)
+def test_search_with_explicit_currency_ceiling(request_text):
+    state = SessionState(session_id="ceiling")
+    text = f"{request_text}咖啡机，最多 129.5 eur"
+    plan = direct(text, state)
+    assert plan.action == "search_products"
+    goal = update_goal(state, plan, text)
+    assert (goal.query, goal.max_price, goal.currency) == ("coffee maker", 129.5, "EUR")
+    assert direct("推荐几款咖啡机，最多3款", state) is None
+    assert direct("找咖啡机，最多80美元，不要红色", state) is None

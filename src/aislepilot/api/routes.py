@@ -59,8 +59,9 @@ async def stream_events(service, payload, visitor, trace, key=None):
             )
             response.trace_id = trace
             if "delta" not in first:
-                for i, paragraph in enumerate(response.reply.split("\n\n")):
-                    emit("delta", {"text": ("\n\n" if i else "") + paragraph})
+                # Send the final, filtered reply in reading order.
+                for start in range(0, len(response.reply), 12):
+                    emit("delta", {"text": response.reply[start : start + 12]})
             if response.products:
                 mark("products")
             queue.put_nowait(
